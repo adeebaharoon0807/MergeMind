@@ -1,23 +1,63 @@
-
 package handlers
 
 import (
-    "github.com/gin-gonic/gin"
-    "github.com/adeebaharoon0807/MergeMind/internal/services"
+	"fmt"
+	"log/slog"
+	"net/http"
+
+	"github.com/adeebaharoon0807/MergeMind/internal/middleware"
+	"github.com/adeebaharoon0807/MergeMind/internal/repository"
+	"github.com/gin-gonic/gin"
 )
 
-func RegisterRoutes(router *gin.Engine) {
-    userService := services.NewUserService()
-    userHandler := NewUserHandler(userService)
+type RouterConfig struct {
+	Log            *slog.Logger
+	Checks         map[string]Check
+	TrustedProxies []string
+	// Store and WebhookSecret enable POST /webhooks/github. Without them the
+	// endpoint answers 503.
+	Store         *repository.Store
+	WebhookSecret string
+	// Dashboard enables login and the product API. Without it, /auth and
+	// /api answer 503.
+	Dashboard *Dashboard
+}
 
-    router.GET("/health", HealthCheck)
+// NewRouter builds the HTTP router with all middleware and routes.
+func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
+	router := gin.New()
 
-    api := router.Group("/api/v1")
-    {
-        api.POST("/users", userHandler.CreateUser)
-        api.GET("/users", userHandler.GetUsers)
-        api.GET("/users/:id", userHandler.GetUserByID)
-        api.PUT("/users/:id", userHandler.UpdateUser)
-        api.DELETE("/users/:id", userHandler.DeleteUser)
-    }
+	// Gin trusts every proxy by default, which lets clients spoof their IP.
+	if err := router.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		return nil, fmt.Errorf("invalid TRUSTED_PROXIES: %w", err)
+	}
+
+	router.Use(
+		middleware.RequestID(),
+		middleware.AccessLog(cfg.Log),
+		middleware.Recovery(cfg.Log, respondInternalError),
+	)
+	if cfg.Dashboard != nil {
+		// Global, so it also answers preflight requests, which match no route.
+		router.Use(middleware.CORS(cfg.Dashboard.Config.Origin))
+	}
+
+	health := NewHealthHandler(cfg.Log, cfg.Checks)
+	router.GET("/healthz", health.Live)
+	router.GET("/readyz", health.Ready)
+
+	webhooks := NewWebhookHandler(cfg.Log, cfg.Store, cfg.WebhookSecret)
+	router.POST("/webhooks/github", webhooks.GitHub)
+
+	if cfg.Dashboard != nil {
+		cfg.Dashboard.register(router)
+	} else {
+		registerUnavailable(router)
+	}
+
+	router.NoRoute(func(c *gin.Context) {
+		respondError(c, http.StatusNotFound, "Not found")
+	})
+
+	return router, nil
 }

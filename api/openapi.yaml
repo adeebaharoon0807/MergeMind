@@ -1,0 +1,294 @@
+openapi: 3.0.3
+info:
+  title: MergeMind API
+  version: 1.0.0
+  description: |
+    The API behind the MergeMind dashboard.
+
+    **Authentication.** Log in by sending the browser to `GET /auth/github/login`.
+    After GitHub authorization, the API sets the `mm_session` cookie and
+    redirects to the dashboard. Browser requests must include credentials
+    (`fetch(url, {credentials: "include"})`).
+
+    **Visibility.** Users see only what GitHub says they can access. Anything
+    else answers 404, never 403, so its existence is not revealed.
+
+    **Changes.** Requests other than GET must come from the dashboard origin
+    (the `Origin` header is checked).
+
+    **Limits.** `/auth`: 20 requests per minute per IP. `/api`: 300 per minute
+    per user. Review requests: 20 per hour per user. Over a limit, the API
+    answers 429 with `Retry-After`.
+servers:
+  - url: http://localhost:9090
+security:
+  - session: []
+paths:
+  /auth/github/login:
+    get:
+      summary: Start logging in with GitHub
+      security: []
+      responses:
+        "302": { description: Redirect to GitHub }
+  /auth/github/callback:
+    get:
+      summary: Finish logging in (GitHub redirects here)
+      security: []
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+      responses:
+        "302": { description: "Session cookie set; redirect to the dashboard. If the user declined, redirect with ?login_error=" }
+        "400": { $ref: "#/components/responses/Error" }
+  /auth/logout:
+    post:
+      summary: Log out
+      responses:
+        "204": { description: Logged out }
+  /api/v1/me:
+    get:
+      summary: The logged-in user and the installations they can see
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } }
+        "401": { $ref: "#/components/responses/Error" }
+  /api/v1/repos:
+    get:
+      summary: Repositories the user can see
+      parameters:
+        - { name: installation_id, in: query, schema: { type: integer } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Repository" } }
+  /api/v1/repos/{id}:
+    parameters:
+      - { $ref: "#/components/parameters/ID" }
+    get:
+      summary: A repository with its effective settings
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { $ref: "#/components/schemas/RepositoryDetail" } } }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      summary: Turn a repository on or off, or change its settings
+      description: Needs admin or maintain permission. `settings` is a JSON merge patch; `null` resets a setting to its default.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled: { type: boolean }
+                settings: { $ref: "#/components/schemas/SettingsPatch" }
+      responses:
+        "200":
+          description: Updated
+          content: { application/json: { schema: { $ref: "#/components/schemas/RepositoryDetail" } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422":
+          description: Invalid settings
+          content: { application/json: { schema: { $ref: "#/components/schemas/ValidationError" } } }
+  /api/v1/repos/{id}/runs:
+    get:
+      summary: Review history, newest first
+      parameters:
+        - { $ref: "#/components/parameters/ID" }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: before, in: query, description: "next_cursor from the previous page", schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { $ref: "#/components/schemas/RunPage" } } }
+  /api/v1/repos/{id}/pulls/{number}/reviews:
+    post:
+      summary: Review a pull request again
+      description: Needs push permission. Reviews the whole pull request and supersedes any review in progress.
+      parameters:
+        - { $ref: "#/components/parameters/ID" }
+        - { name: number, in: path, required: true, schema: { type: integer } }
+      responses:
+        "202":
+          description: Review queued
+          content: { application/json: { schema: { type: object, properties: { run_id: { type: integer } } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+  /api/v1/runs/{id}:
+    get:
+      summary: One review with its findings
+      parameters:
+        - { $ref: "#/components/parameters/ID" }
+        - { name: include_rejected, in: query, schema: { type: boolean, default: false } }
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { $ref: "#/components/schemas/RunDetail" } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/installations/{id}/usage:
+    get:
+      summary: AI spending this month and before
+      parameters:
+        - { $ref: "#/components/parameters/ID" }
+        - { name: months, in: query, schema: { type: integer, minimum: 1, maximum: 24, default: 6 } }
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { $ref: "#/components/schemas/Usage" } } }
+        "404": { $ref: "#/components/responses/Error" }
+components:
+  securitySchemes:
+    session: { type: apiKey, in: cookie, name: mm_session }
+  parameters:
+    ID: { name: id, in: path, required: true, schema: { type: integer } }
+  responses:
+    Error:
+      description: Error
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  schemas:
+    Error:
+      type: object
+      properties: { error: { type: string } }
+    ValidationError:
+      type: object
+      properties:
+        error: { type: string }
+        fields:
+          type: array
+          items: { type: object, properties: { field: { type: string }, message: { type: string } } }
+    Money:
+      type: object
+      properties:
+        micro_usd: { type: integer }
+        usd: { type: string, example: "12.34" }
+    Me:
+      type: object
+      properties:
+        user:
+          type: object
+          properties: { id: { type: integer }, login: { type: string }, avatar_url: { type: string } }
+        installations:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: integer }
+              account_login: { type: string }
+              account_type: { type: string, enum: [User, Organization] }
+              status: { type: string, enum: [active, suspended] }
+              repository_count: { type: integer }
+    Repository:
+      type: object
+      properties:
+        id: { type: integer }
+        installation_id: { type: integer }
+        full_name: { type: string }
+        private: { type: boolean }
+        default_branch: { type: string }
+        enabled: { type: boolean }
+        permission: { type: string, enum: [read, write, admin] }
+        last_run: { allOf: [{ $ref: "#/components/schemas/RunSummary" }], nullable: true }
+    Settings:
+      type: object
+      properties:
+        ignore_paths: { type: array, items: { type: string } }
+        min_severity: { type: string, enum: [low, medium, high, critical] }
+        min_confidence: { type: number }
+        max_comments: { type: integer }
+        instructions: { type: string }
+        fail_check_on: { type: string, enum: [none, low, medium, high, critical] }
+        post_summary_when_clean: { type: boolean }
+    SettingsPatch:
+      description: Any subset of Settings; null resets a setting.
+      allOf: [{ $ref: "#/components/schemas/Settings" }]
+    RepositoryDetail:
+      allOf:
+        - $ref: "#/components/schemas/Repository"
+        - type: object
+          properties:
+            settings:
+              type: object
+              properties:
+                values: { $ref: "#/components/schemas/Settings" }
+                sources:
+                  type: object
+                  description: Where each setting comes from. The repository's `.mergemind.yml` wins over the dashboard.
+                  additionalProperties: { type: string, enum: [default, dashboard, file] }
+                dashboard: { type: object, description: Settings saved in MergeMind }
+                file:
+                  type: object
+                  properties:
+                    status: { type: string, enum: [found, absent, invalid, unavailable] }
+                    error: { type: string }
+    RunSummary:
+      type: object
+      properties:
+        id: { type: integer }
+        pull_request:
+          type: object
+          properties: { number: { type: integer }, title: { type: string }, author: { type: string }, state: { type: string } }
+        head_sha: { type: string }
+        trigger: { type: string, enum: [opened, synchronize, reopened, ready_for_review, comment, api] }
+        mode: { type: string, enum: [full, incremental] }
+        status: { type: string, enum: [queued, running, publishing, completed, failed, skipped, superseded] }
+        status_reason: { type: string }
+        cost: { $ref: "#/components/schemas/Money" }
+        created_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time, nullable: true }
+    RunPage:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/RunSummary" } }
+        next_cursor: { type: string, nullable: true }
+    Finding:
+      type: object
+      properties:
+        id: { type: integer }
+        path: { type: string }
+        start_line: { type: integer }
+        end_line: { type: integer }
+        side: { type: string, enum: [LEFT, RIGHT] }
+        category: { type: string, enum: [bug, security, performance, maintainability] }
+        severity: { type: string, enum: [low, medium, high, critical] }
+        confidence: { type: number }
+        title: { type: string }
+        body: { type: string }
+        suggestion: { type: string }
+        status: { type: string, enum: [candidate, published, summary_only, suppressed, rejected, resolved] }
+        github_comment_id: { type: integer, nullable: true }
+    RunDetail:
+      allOf:
+        - $ref: "#/components/schemas/RunSummary"
+        - type: object
+          properties:
+            repository_id: { type: integer }
+            model: { type: string }
+            prompt_version: { type: string }
+            tokens: { type: object, properties: { input: { type: integer }, output: { type: integer } } }
+            summary: { type: string, description: Markdown }
+            github_review_id: { type: integer, nullable: true }
+            started_at: { type: string, format: date-time, nullable: true }
+            findings: { type: array, items: { $ref: "#/components/schemas/Finding" } }
+    UsagePeriod:
+      type: object
+      properties:
+        period: { type: string, example: "2026-11" }
+        limit: { $ref: "#/components/schemas/Money" }
+        spent: { $ref: "#/components/schemas/Money" }
+        reserved: { $ref: "#/components/schemas/Money" }
+        run_count: { type: integer }
+    Usage:
+      type: object
+      properties:
+        installation_id: { type: integer }
+        current: { $ref: "#/components/schemas/UsagePeriod" }
+        history: { type: array, items: { $ref: "#/components/schemas/UsagePeriod" } }

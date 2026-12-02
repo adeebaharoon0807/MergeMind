@@ -1,0 +1,16 @@
+{
+  "action": "created",
+  "issue": {
+    "number": 7,
+    "title": "Add retry to the HTTP client",
+    "pull_request": { "url": "https://api.github.com/repos/acme/widgets/pulls/7" }
+  },
+  "comment": {
+    "id": 3001,
+    "body": "Pushed a fix.\n\n@mergemind review",
+    "user": { "login": "writer-octo", "type": "User" }
+  },
+  "repository": { "id": 5001, "name": "widgets", "full_name": "acme/widgets", "private": true },
+  "sender": { "login": "writer-octo", "type": "User" },
+  "installation": { "id": 777 }
+}

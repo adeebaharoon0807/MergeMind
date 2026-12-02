@@ -1,0 +1,15 @@
+{
+  "action": "created",
+  "installation": {
+    "id": 777,
+    "account": { "login": "acme", "id": 9001, "type": "Organization" },
+    "repository_selection": "selected",
+    "permissions": { "contents": "read", "metadata": "read", "pull_requests": "write", "checks": "write" },
+    "events": ["pull_request", "installation_repositories"],
+    "suspended_at": null
+  },
+  "repositories": [
+    { "id": 5001, "node_id": "R_1", "name": "widgets", "full_name": "acme/widgets", "private": true }
+  ],
+  "sender": { "login": "octocat", "id": 583231, "type": "User" }
+}

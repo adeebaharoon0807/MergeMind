@@ -1,0 +1,13 @@
+{
+  "action": "created",
+  "comment": {
+    "id": 4001,
+    "body": "This is intended. @MergeMind ignore",
+    "user": { "login": "writer-octo", "type": "User" },
+    "in_reply_to_id": 88001
+  },
+  "pull_request": { "number": 7, "state": "open" },
+  "repository": { "id": 5001, "name": "widgets", "full_name": "acme/widgets", "private": true },
+  "sender": { "login": "writer-octo", "type": "User" },
+  "installation": { "id": 777 }
+}

@@ -1,0 +1,191 @@
+package queue
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/adeebaharoon0807/MergeMind/internal/repository"
+	"github.com/hibiken/asynq"
+	goredis "github.com/redis/go-redis/v9"
+)
+
+// Handler runs one task. It must be idempotent.
+type Handler func(ctx context.Context, payload []byte) error
+
+type WorkerConfig struct {
+	Concurrency       int
+	ReviewConcurrency int
+	ShutdownTimeout   time.Duration
+	Handlers          map[TaskType]Handler
+}
+
+// Worker relays, sweeps and runs tasks. Reviews get their own pool, because
+// they take minutes and would otherwise block webhook processing.
+type Worker struct {
+	store   *repository.Store
+	log     *slog.Logger
+	cfg     WorkerConfig
+	relay   *Relay
+	sweeper *Sweeper
+	servers []*asynq.Server
+}
+
+func NewWorker(store *repository.Store, redis goredis.UniversalClient, log *slog.Logger, cfg WorkerConfig) (*Worker, error) {
+	for taskType := range cfg.Handlers {
+		if _, ok := taskConfigs[taskType]; !ok {
+			return nil, fmt.Errorf("handler for unknown task type %q", taskType)
+		}
+	}
+
+	w := &Worker{
+		store:   store,
+		log:     log,
+		cfg:     cfg,
+		relay:   NewRelay(store, redis, log),
+		sweeper: NewSweeper(store, redis, log),
+	}
+
+	newServer := func(concurrency int, queues map[string]int) *asynq.Server {
+		return asynq.NewServerFromRedisClient(redis, asynq.Config{
+			Concurrency:     concurrency,
+			Queues:          queues,
+			IsFailure:       isFailure,
+			RetryDelayFunc:  retryDelay,
+			ErrorHandler:    asynq.ErrorHandlerFunc(w.handleError),
+			ShutdownTimeout: cfg.ShutdownTimeout,
+			Logger:          asynqLogger{log},
+			LogLevel:        asynq.WarnLevel,
+		})
+	}
+	w.servers = []*asynq.Server{
+		newServer(cfg.Concurrency, map[string]int{QueueCritical: 6, QueueMaintenance: 1}),
+		newServer(cfg.ReviewConcurrency, map[string]int{QueueReview: 1}),
+	}
+
+	return w, nil
+}
+
+// Run works until ctx is cancelled, then lets running tasks finish. Tasks that
+// outlast the shutdown timeout go back to the queue.
+func (w *Worker) Run(ctx context.Context) error {
+	mux := asynq.NewServeMux()
+	for taskType, handler := range w.cfg.Handlers {
+		mux.HandleFunc(string(taskType), w.track(handler))
+	}
+
+	loopCtx, stopLoops := context.WithCancel(ctx)
+	defer stopLoops()
+
+	for i, server := range w.servers {
+		if err := server.Start(mux); err != nil {
+			w.shutdown(w.servers[:i])
+			return fmt.Errorf("start queue server: %w", err)
+		}
+	}
+
+	var loops sync.WaitGroup
+	for _, loop := range []func(context.Context){w.relay.Run, w.sweeper.Run} {
+		loops.Add(1)
+		go func() {
+			defer loops.Done()
+			loop(loopCtx)
+		}()
+	}
+
+	<-ctx.Done()
+	loops.Wait()
+	w.shutdown(w.servers)
+
+	return nil
+}
+
+func (w *Worker) shutdown(servers []*asynq.Server) {
+	var wg sync.WaitGroup
+	for _, server := range servers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			server.Shutdown()
+		}()
+	}
+	wg.Wait()
+}
+
+// track skips tasks that already finished and records completion in Postgres
+// before Asynq forgets the task.
+func (w *Worker) track(handler Handler) asynq.HandlerFunc {
+	return func(ctx context.Context, task *asynq.Task) error {
+		id, ok := asynq.GetTaskID(ctx)
+		if !ok {
+			return Permanent(errors.New("task has no ID"))
+		}
+
+		msg, err := w.store.Outbox(ctx, id)
+		if errors.Is(err, repository.ErrNotFound) {
+			return Permanent(errors.New("task has no outbox record"))
+		}
+		if err != nil {
+			return fmt.Errorf("load outbox record: %w", err)
+		}
+		if msg.CompletedAt != nil {
+			return nil
+		}
+		if time.Since(msg.AvailableAt) > maxTaskAge {
+			return Permanent(fmt.Errorf("task is older than %s", maxTaskAge))
+		}
+
+		if err := handler(ctx, task.Payload()); err != nil {
+			return err
+		}
+
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if err := w.store.CompleteOutbox(saveCtx, id); err != nil {
+			return fmt.Errorf("record completion: %w", err)
+		}
+
+		return nil
+	}
+}
+
+func (w *Worker) handleError(ctx context.Context, task *asynq.Task, err error) {
+	id, _ := asynq.GetTaskID(ctx)
+	retried, _ := asynq.GetRetryCount(ctx)
+	maxRetry, _ := asynq.GetMaxRetry(ctx)
+	log := w.log.With("task_id", id, "type", task.Type(), "retried", retried, "max_retry", maxRetry, "error", err)
+
+	// Must match how Asynq decides to archive a task.
+	if retried < maxRetry && !errors.Is(err, asynq.SkipRetry) {
+		if isFailure(err) {
+			log.Warn("task failed and will be retried")
+		} else {
+			log.Info("task delayed")
+		}
+		return
+	}
+
+	log.Error("task failed permanently")
+
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := w.store.FailOutbox(saveCtx, id, err.Error()); err != nil {
+		w.log.Error("could not record task failure; the sweeper will", "task_id", id, "error", err)
+	}
+}
+
+// asynqLogger adapts slog to Asynq's logger.
+type asynqLogger struct{ log *slog.Logger }
+
+func (l asynqLogger) Debug(args ...any) { l.log.Debug(fmt.Sprint(args...)) }
+func (l asynqLogger) Info(args ...any)  { l.log.Info(fmt.Sprint(args...)) }
+func (l asynqLogger) Warn(args ...any)  { l.log.Warn(fmt.Sprint(args...)) }
+func (l asynqLogger) Error(args ...any) { l.log.Error(fmt.Sprint(args...)) }
+func (l asynqLogger) Fatal(args ...any) {
+	l.log.Error(fmt.Sprint(args...))
+	os.Exit(1)
+}

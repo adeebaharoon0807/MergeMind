@@ -1,73 +1,435 @@
 package config
 
 import (
-    "fmt"
-    "os"
-    "strconv"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/joho/godotenv"
+)
+
+const (
+	EnvDevelopment = "development"
+	EnvStaging     = "staging"
+	EnvProduction  = "production"
 )
 
 type Config struct {
-    AppEnv string
-    APIPort int
+	AppEnv          string
+	LogLevel        slog.Level
+	APIPort         int
+	TrustedProxies  []string
+	ShutdownTimeout time.Duration
 
-    DBHost     string
-    DBPort     int
-    DBUser     string
-    DBPassword string
-    DBName     string
-    DBSSLMode  string
+	DatabaseURL string
+
+	RedisAddr     string
+	RedisPassword string
+
+	WorkerConcurrency int
+	ReviewConcurrency int
+
+	// GitHub settings are optional here because every binary loads this
+	// config. The API and worker call RequireGitHubWebhook and RequireGitHubApp.
+	GitHubAppID         int64
+	GitHubPrivateKey    *rsa.PrivateKey
+	GitHubWebhookSecret string
+	GitHubAPIURL        string
+	// GitHubAppSlug is the App's URL name. Commands are "@<slug> review"
+	// and its bot account is "<slug>[bot]".
+	GitHubAppSlug string
+
+	LLM LLMConfig
+
+	Dashboard DashboardConfig
 }
 
+// DashboardConfig configures login and the product API. It is optional in
+// development; the API calls RequireDashboard.
+type DashboardConfig struct {
+	ClientID     string
+	ClientSecret string
+	// WebURL is GitHub's web address, where users authorize the App.
+	WebURL string
+	// PublicURL is the API's external address, used for the OAuth callback.
+	PublicURL string
+	// Origin is the dashboard's origin, the only one allowed to call the API
+	// from a browser.
+	Origin string
+	// SessionKey encrypts the GitHub tokens kept in sessions.
+	SessionKey []byte
+}
+
+// Enabled reports whether login is configured.
+func (d DashboardConfig) Enabled() bool {
+	return d.ClientID != "" && d.ClientSecret != "" && d.PublicURL != "" && d.Origin != "" && len(d.SessionKey) == 32
+}
+
+// LLMConfig configures the review engine.
+type LLMConfig struct {
+	// APIKey is optional here; the worker calls RequireLLM.
+	APIKey string
+	// BaseURL overrides the Anthropic API URL, for tests and proxies.
+	BaseURL     string
+	Model       string
+	VerifyModel string
+	Effort      string
+	// MonthlyBudgetMicroUSD is the default spending limit for each tenant.
+	MonthlyBudgetMicroUSD int64
+	// MaxDiffTokens caps how much of a pull request one run reviews.
+	MaxDiffTokens int
+}
+
+func (c *Config) IsDevelopment() bool {
+	return c.AppEnv == EnvDevelopment
+}
+
+// Load reads configuration from the environment and reports every problem at
+// once. In development it also reads a .env file, which never overrides
+// variables that are already set. Error messages never contain secret values.
 func Load() (*Config, error) {
-    apiPort, err := getEnvInt("API_PORT", 8080)
-    if err != nil {
-        return nil, err
-    }
+	appEnv := getEnv("APP_ENV", EnvDevelopment)
+	if appEnv == EnvDevelopment {
+		if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, errors.New("the .env file could not be read or parsed")
+		}
+		appEnv = getEnv("APP_ENV", EnvDevelopment)
+	}
 
-    dbPort, err := getEnvInt("DB_PORT", 5432)
-    if err != nil {
-        return nil, err
-    }
+	var errs []error
 
-    cfg := &Config{
-        AppEnv:     getEnv("APP_ENV", "development"),
-        APIPort:    apiPort,
-        DBHost:     getEnv("DB_HOST", "localhost"),
-        DBPort:     dbPort,
-        DBUser:     getEnv("DB_USER", ""),
-        DBPassword: getEnv("DB_PASSWORD", ""),
-        DBName:     getEnv("DB_NAME", ""),
-        DBSSLMode:  getEnv("DB_SSLMODE", "disable"),
-    }
+	switch appEnv {
+	case EnvDevelopment, EnvStaging, EnvProduction:
+	default:
+		errs = append(errs, fmt.Errorf("APP_ENV must be %s, %s or %s", EnvDevelopment, EnvStaging, EnvProduction))
+	}
 
-    if cfg.DBUser == "" || cfg.DBName == "" {
-        return nil, fmt.Errorf("DB_USER and DB_NAME are required")
-    }
+	cfg := &Config{
+		AppEnv:         appEnv,
+		TrustedProxies: splitList(os.Getenv("TRUSTED_PROXIES")),
+		DatabaseURL:    os.Getenv("DATABASE_URL"),
+		RedisAddr:      os.Getenv("REDIS_ADDR"),
+		RedisPassword:  os.Getenv("REDIS_PASSWORD"),
+	}
 
-    return cfg, nil
+	if err := cfg.LogLevel.UnmarshalText([]byte(getEnv("LOG_LEVEL", "info"))); err != nil {
+		errs = append(errs, errors.New("LOG_LEVEL must be debug, info, warn or error"))
+	}
+
+	port, err := strconv.Atoi(getEnv("API_PORT", "9090"))
+	if err != nil || port < 1 || port > 65535 {
+		errs = append(errs, errors.New("API_PORT must be a number from 1 to 65535"))
+	}
+	cfg.APIPort = port
+
+	timeout, err := time.ParseDuration(getEnv("SHUTDOWN_TIMEOUT", "20s"))
+	if err != nil || timeout <= 0 {
+		errs = append(errs, errors.New("SHUTDOWN_TIMEOUT must be a positive duration such as 20s"))
+	}
+	cfg.ShutdownTimeout = timeout
+
+	for _, setting := range []struct {
+		key, fallback string
+		target        *int
+	}{
+		{"WORKER_CONCURRENCY", "10", &cfg.WorkerConcurrency},
+		{"REVIEW_CONCURRENCY", "5", &cfg.ReviewConcurrency},
+	} {
+		n, err := strconv.Atoi(getEnv(setting.key, setting.fallback))
+		if err != nil || n < 1 || n > 100 {
+			errs = append(errs, fmt.Errorf("%s must be a number from 1 to 100", setting.key))
+		}
+		*setting.target = n
+	}
+
+	if err := validateDatabaseURL(cfg.DatabaseURL); err != nil {
+		errs = append(errs, err)
+	}
+
+	if cfg.RedisAddr == "" {
+		errs = append(errs, errors.New("REDIS_ADDR is required"))
+	} else if _, _, err := net.SplitHostPort(cfg.RedisAddr); err != nil {
+		errs = append(errs, errors.New("REDIS_ADDR must look like host:port"))
+	}
+
+	errs = append(errs, cfg.loadGitHub()...)
+	errs = append(errs, cfg.loadLLM()...)
+	errs = append(errs, cfg.loadDashboard()...)
+
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("invalid configuration: %w", errors.Join(errs...))
+	}
+
+	return cfg, nil
+}
+
+func (c *Config) loadGitHub() []error {
+	var errs []error
+
+	c.GitHubWebhookSecret = os.Getenv("GITHUB_WEBHOOK_SECRET")
+	c.GitHubAppSlug = getEnv("GITHUB_APP_SLUG", "mergemind")
+	if !appSlug.MatchString(c.GitHubAppSlug) {
+		errs = append(errs, errors.New("GITHUB_APP_SLUG must be the App's URL name: lowercase letters, digits and hyphens"))
+	}
+	c.GitHubAPIURL = strings.TrimRight(getEnv("GITHUB_API_URL", "https://api.github.com"), "/")
+	if u, err := url.Parse(c.GitHubAPIURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		errs = append(errs, errors.New("GITHUB_API_URL must be an http or https URL"))
+	}
+
+	if raw := os.Getenv("GITHUB_APP_ID"); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id < 1 {
+			errs = append(errs, errors.New("GITHUB_APP_ID must be a positive number"))
+		}
+		c.GitHubAppID = id
+	}
+
+	keyPEM := []byte(os.Getenv("GITHUB_PRIVATE_KEY"))
+	if path := os.Getenv("GITHUB_PRIVATE_KEY_PATH"); path != "" {
+		if len(keyPEM) > 0 {
+			return append(errs, errors.New("set GITHUB_PRIVATE_KEY or GITHUB_PRIVATE_KEY_PATH, not both"))
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return append(errs, errors.New("GITHUB_PRIVATE_KEY_PATH could not be read"))
+		}
+		keyPEM = data
+	}
+	if len(keyPEM) > 0 {
+		key, err := parsePrivateKey(keyPEM)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		c.GitHubPrivateKey = key
+	}
+
+	return errs
+}
+
+const defaultModel = "claude-opus-5-5"
+
+var appSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}$`)
+
+func (c *Config) loadLLM() []error {
+	var errs []error
+
+	c.LLM = LLMConfig{
+		APIKey:      os.Getenv("LLM_API_KEY"),
+		BaseURL:     os.Getenv("LLM_BASE_URL"),
+		Model:       getEnv("LLM_MODEL", defaultModel),
+		VerifyModel: getEnv("LLM_VERIFY_MODEL", getEnv("LLM_MODEL", defaultModel)),
+		Effort:      getEnv("LLM_EFFORT", "high"),
+	}
+
+	switch c.LLM.Effort {
+	case "low", "medium", "high", "xhigh", "max":
+	default:
+		errs = append(errs, errors.New("LLM_EFFORT must be low, medium, high, xhigh or max"))
+	}
+
+	budget, err := strconv.ParseFloat(getEnv("LLM_MONTHLY_BUDGET_USD", "100"), 64)
+	if err != nil || budget < 0 || budget > 1_000_000 {
+		errs = append(errs, errors.New("LLM_MONTHLY_BUDGET_USD must be a number from 0 to 1000000"))
+	}
+	c.LLM.MonthlyBudgetMicroUSD = int64(budget * 1_000_000)
+
+	tokens, err := strconv.Atoi(getEnv("REVIEW_MAX_DIFF_TOKENS", "200000"))
+	if err != nil || tokens < 10_000 || tokens > 900_000 {
+		errs = append(errs, errors.New("REVIEW_MAX_DIFF_TOKENS must be a number from 10000 to 900000"))
+	}
+	c.LLM.MaxDiffTokens = tokens
+
+	if c.LLM.BaseURL != "" {
+		if u, err := url.Parse(c.LLM.BaseURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			errs = append(errs, errors.New("LLM_BASE_URL must be an http or https URL"))
+		}
+	}
+
+	return errs
+}
+
+func (c *Config) loadDashboard() []error {
+	var errs []error
+
+	c.Dashboard = DashboardConfig{
+		ClientID:     os.Getenv("GITHUB_CLIENT_ID"),
+		ClientSecret: os.Getenv("GITHUB_CLIENT_SECRET"),
+		WebURL:       strings.TrimRight(getEnv("GITHUB_WEB_URL", "https://github.com"), "/"),
+		PublicURL:    strings.TrimRight(os.Getenv("PUBLIC_URL"), "/"),
+		Origin:       strings.TrimRight(os.Getenv("DASHBOARD_ORIGIN"), "/"),
+	}
+
+	for _, u := range []struct{ key, value string }{
+		{"GITHUB_WEB_URL", c.Dashboard.WebURL},
+		{"PUBLIC_URL", c.Dashboard.PublicURL},
+		{"DASHBOARD_ORIGIN", c.Dashboard.Origin},
+	} {
+		if u.value == "" {
+			continue
+		}
+		parsed, err := url.Parse(u.value)
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+			errs = append(errs, fmt.Errorf("%s must be an http or https URL", u.key))
+		}
+	}
+	if o := c.Dashboard.Origin; o != "" {
+		// An origin is scheme, host and port only.
+		if parsed, err := url.Parse(o); err == nil && (parsed.Path != "" || parsed.RawQuery != "") {
+			errs = append(errs, errors.New("DASHBOARD_ORIGIN must be an origin such as https://app.example.com, without a path"))
+		}
+	}
+
+	if raw := os.Getenv("SESSION_KEY"); raw != "" {
+		key, err := base64.StdEncoding.DecodeString(raw)
+		if err != nil || len(key) != 32 {
+			errs = append(errs, errors.New("SESSION_KEY must be 32 random bytes in base64; generate one with: openssl rand -base64 32"))
+		} else {
+			c.Dashboard.SessionKey = key
+		}
+	}
+
+	return errs
+}
+
+// RequireDashboard reports missing login settings outside development. In
+// development, login and the product API answer 503 without them.
+func (c *Config) RequireDashboard() error {
+	if c.IsDevelopment() || c.Dashboard.Enabled() {
+		return nil
+	}
+
+	var missing []string
+	for _, s := range []struct {
+		key string
+		ok  bool
+	}{
+		{"GITHUB_CLIENT_ID", c.Dashboard.ClientID != ""},
+		{"GITHUB_CLIENT_SECRET", c.Dashboard.ClientSecret != ""},
+		{"PUBLIC_URL", c.Dashboard.PublicURL != ""},
+		{"DASHBOARD_ORIGIN", c.Dashboard.Origin != ""},
+		{"SESSION_KEY", len(c.Dashboard.SessionKey) == 32},
+	} {
+		if !s.ok {
+			missing = append(missing, s.key)
+		}
+	}
+
+	return fmt.Errorf("invalid configuration: %s required", strings.Join(missing, ", "))
+}
+
+// RequireLLM reports a missing API key outside development.
+func (c *Config) RequireLLM() error {
+	if c.LLM.APIKey == "" && !c.IsDevelopment() {
+		return errors.New("invalid configuration: LLM_API_KEY is required")
+	}
+
+	return nil
+}
+
+// parsePrivateKey accepts the PKCS#1 key GitHub issues and PKCS#8. Errors
+// never contain key material.
+func parsePrivateKey(data []byte) (*rsa.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("the GitHub private key is not PEM encoded")
+	}
+	if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return key, nil
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, errors.New("the GitHub private key is not a valid RSA key")
+	}
+	key, ok := parsed.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("the GitHub private key must be an RSA key")
+	}
+
+	return key, nil
+}
+
+// RequireGitHubWebhook reports a missing webhook secret outside development.
+// In development the webhook endpoint answers 503 instead.
+func (c *Config) RequireGitHubWebhook() error {
+	if c.GitHubWebhookSecret == "" && !c.IsDevelopment() {
+		return errors.New("invalid configuration: GITHUB_WEBHOOK_SECRET is required")
+	}
+
+	return nil
+}
+
+// RequireGitHubApp reports missing app credentials outside development.
+func (c *Config) RequireGitHubApp() error {
+	if c.IsDevelopment() {
+		return nil
+	}
+
+	var errs []error
+	if c.GitHubAppID == 0 {
+		errs = append(errs, errors.New("GITHUB_APP_ID is required"))
+	}
+	if c.GitHubPrivateKey == nil {
+		errs = append(errs, errors.New("GITHUB_PRIVATE_KEY or GITHUB_PRIVATE_KEY_PATH is required"))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("invalid configuration: %w", errors.Join(errs...))
+	}
+
+	return nil
+}
+
+// HasGitHubApp reports whether app credentials are configured.
+func (c *Config) HasGitHubApp() bool {
+	return c.GitHubAppID != 0 && c.GitHubPrivateKey != nil
+}
+
+func validateDatabaseURL(raw string) error {
+	if raw == "" {
+		return errors.New("DATABASE_URL is required")
+	}
+
+	// The url.Parse error is dropped on purpose: it includes the password.
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("DATABASE_URL is not a valid URL; percent-encode special characters in the password")
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return errors.New("DATABASE_URL must start with postgres:// or postgresql://")
+	}
+	if u.Hostname() == "" || strings.Trim(u.Path, "/") == "" {
+		return errors.New("DATABASE_URL must include a host and a database name")
+	}
+
+	return nil
 }
 
 func getEnv(key, fallback string) string {
-    value := os.Getenv(key)
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
 
-    if value == "" {
-        return fallback
-    }
-
-    return value
+	return fallback
 }
 
-func getEnvInt(key string, fallback int) (int, error) {
-    value := os.Getenv(key)
+func splitList(raw string) []string {
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
 
-    if value == "" {
-        return fallback, nil
-    }
-
-    parsed, err := strconv.Atoi(value)
-    if err != nil {
-        return 0, fmt.Errorf("invalid integer value for %s: %w", key, err)
-    }
-
-    return parsed, nil
+	return out
 }

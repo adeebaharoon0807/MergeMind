@@ -1,45 +1,47 @@
 package database
 
 import (
-    "fmt"
-    "time"
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
 
-    "github.com/adeebaharoon0807/MergeMind/internal/config"
-
-    "gorm.io/driver/postgres"
-    "gorm.io/gorm"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
-func NewPostgres(cfg *config.Config) (*gorm.DB, error) {
-    dsn := fmt.Sprintf(
-        "host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-        cfg.DBHost,
-        cfg.DBPort,
-        cfg.DBUser,
-        cfg.DBPassword,
-        cfg.DBName,
-        cfg.DBSSLMode,
-    )
+// NewPostgres opens a connection pool and verifies the database is reachable.
+func NewPostgres(ctx context.Context, databaseURL string, log *slog.Logger) (*gorm.DB, error) {
+	db, err := gorm.Open(postgres.Open(databaseURL), &gorm.Config{
+		DisableAutomaticPing: true, // pinged below with a context
+		Logger: gormlogger.New(
+			slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+			gormlogger.Config{
+				SlowThreshold:             200 * time.Millisecond,
+				LogLevel:                  gormlogger.Warn,
+				IgnoreRecordNotFoundError: true,
+				ParameterizedQueries:      true, // keep query values out of logs
+			},
+		),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to open PostgreSQL: %w", err)
+	}
 
-    db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-    if err != nil {
-        return nil, fmt.Errorf("failed to connect to PostgreSQL: %w", err)
-    }
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get underlying SQL connection: %w", err)
+	}
 
-    sqlDB, err := db.DB()
-    if err != nil {
-        return nil, fmt.Errorf("failed to get underlying SQL connection: %w", err)
-    }
+	sqlDB.SetMaxOpenConns(25)
+	sqlDB.SetMaxIdleConns(10)
+	sqlDB.SetConnMaxLifetime(time.Hour)
 
-    // Connection pool configuration.
-    sqlDB.SetMaxOpenConns(25)
-    sqlDB.SetMaxIdleConns(10)
-    sqlDB.SetConnMaxLifetime(time.Hour)
+	if err := sqlDB.PingContext(ctx); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("PostgreSQL ping failed: %w", err)
+	}
 
-    // Verify the database is reachable.
-    if err := sqlDB.Ping(); err != nil {
-        return nil, fmt.Errorf("PostgreSQL ping failed: %w", err)
-    }
-
-    return db, nil
+	return db, nil
 }
