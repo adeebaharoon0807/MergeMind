@@ -102,3 +102,18 @@ func TestDashboardUnavailableWithoutConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestWebhookPostRouteRegistered(t *testing.T) {
+	router := newTestRouter(t, &bytes.Buffer{}, nil)
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/github", nil)
+	rec := httptest.NewRecorder()
+
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("got %d, want 503 from the registered but unconfigured webhook route: %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "Webhooks are not configured") {
+		t.Errorf("request did not reach webhook handler: %s", rec.Body)
+	}
+}
