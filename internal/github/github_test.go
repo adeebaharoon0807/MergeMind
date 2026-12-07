@@ -188,6 +188,9 @@ func TestErrorMapping(t *testing.T) {
 			var api *APIError
 			return errors.As(err, &api) && !api.Temporary() && strings.Contains(api.Message, "not accessible")
 		}},
+		"app user authorization required": {403, nil, `{"message":"You must authenticate with an access token authorized to a GitHub App in order to list installations"}`, func(err error) bool {
+			return errors.Is(err, ErrAppAuthorizationRequired)
+		}},
 		"server error": {502, nil, `bad gateway`, func(err error) bool {
 			var api *APIError
 			return errors.As(err, &api) && api.Temporary()
