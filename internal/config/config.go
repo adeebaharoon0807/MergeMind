@@ -80,8 +80,9 @@ func (d DashboardConfig) Enabled() bool {
 // LLMConfig configures the review engine.
 type LLMConfig struct {
 	// APIKey is optional here; the worker calls RequireLLM.
-	APIKey string
-	// BaseURL overrides the Anthropic API URL, for tests and proxies.
+	Provider string
+	APIKey   string
+	// BaseURL overrides the selected provider's API URL, for tests and proxies.
 	BaseURL     string
 	Model       string
 	VerifyModel string
@@ -218,25 +219,41 @@ func (c *Config) loadGitHub() []error {
 	return errs
 }
 
-const defaultModel = "claude-opus-5-5"
+const (
+	defaultAnthropicModel = "claude-opus-5-5"
+	defaultGeminiModel    = "gemini-3.8-flash"
+)
 
 var appSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}$`)
 
 func (c *Config) loadLLM() []error {
 	var errs []error
 
-	c.LLM = LLMConfig{
-		APIKey:      os.Getenv("LLM_API_KEY"),
-		BaseURL:     os.Getenv("LLM_BASE_URL"),
-		Model:       getEnv("LLM_MODEL", defaultModel),
-		VerifyModel: getEnv("LLM_VERIFY_MODEL", getEnv("LLM_MODEL", defaultModel)),
-		Effort:      getEnv("LLM_EFFORT", "high"),
+	provider := getEnv("LLM_PROVIDER", "gemini")
+	c.LLM = LLMConfig{Provider: provider, Effort: getEnv("LLM_EFFORT", "high")}
+
+	switch provider {
+	case "anthropic":
+		c.LLM.APIKey = os.Getenv("LLM_API_KEY")
+		c.LLM.BaseURL = os.Getenv("LLM_BASE_URL")
+		c.LLM.Model = getEnv("LLM_MODEL", defaultAnthropicModel)
+		c.LLM.VerifyModel = getEnv("LLM_VERIFY_MODEL", c.LLM.Model)
+	case "gemini":
+		c.LLM.APIKey = os.Getenv("GEMINI_API_KEY")
+		c.LLM.BaseURL = os.Getenv("GEMINI_BASE_URL")
+		c.LLM.Model = getEnv("GEMINI_MODEL", defaultGeminiModel)
+		c.LLM.VerifyModel = getEnv("GEMINI_VERIFY_MODEL", c.LLM.Model)
+	default:
+		errs = append(errs, errors.New("LLM_PROVIDER must be gemini or anthropic"))
 	}
 
 	switch c.LLM.Effort {
 	case "low", "medium", "high", "xhigh", "max":
 	default:
 		errs = append(errs, errors.New("LLM_EFFORT must be low, medium, high, xhigh or max"))
+	}
+	if provider == "gemini" && (c.LLM.Effort == "xhigh" || c.LLM.Effort == "max") {
+		errs = append(errs, errors.New("LLM_EFFORT must be low, medium or high when LLM_PROVIDER is gemini"))
 	}
 
 	budget, err := strconv.ParseFloat(getEnv("LLM_MONTHLY_BUDGET_USD", "100"), 64)
@@ -251,9 +268,13 @@ func (c *Config) loadLLM() []error {
 	}
 	c.LLM.MaxDiffTokens = tokens
 
+	baseURLKey := "LLM_BASE_URL"
+	if provider == "gemini" {
+		baseURLKey = "GEMINI_BASE_URL"
+	}
 	if c.LLM.BaseURL != "" {
 		if u, err := url.Parse(c.LLM.BaseURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			errs = append(errs, errors.New("LLM_BASE_URL must be an http or https URL"))
+			errs = append(errs, fmt.Errorf("%s must be an http or https URL", baseURLKey))
 		}
 	}
 
@@ -332,7 +353,11 @@ func (c *Config) RequireDashboard() error {
 // RequireLLM reports a missing API key outside development.
 func (c *Config) RequireLLM() error {
 	if c.LLM.APIKey == "" && !c.IsDevelopment() {
-		return errors.New("invalid configuration: LLM_API_KEY is required")
+		key := "GEMINI_API_KEY"
+		if c.LLM.Provider == "anthropic" {
+			key = "LLM_API_KEY"
+		}
+		return fmt.Errorf("invalid configuration: %s is required", key)
 	}
 
 	return nil

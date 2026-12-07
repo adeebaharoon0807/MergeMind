@@ -37,10 +37,15 @@ func setValid(t *testing.T) {
 		"GITHUB_APP_SLUG":         "",
 
 		"LLM_API_KEY":            "",
+		"LLM_PROVIDER":           "",
 		"LLM_BASE_URL":           "",
 		"LLM_MODEL":              "",
 		"LLM_VERIFY_MODEL":       "",
 		"LLM_EFFORT":             "",
+		"GEMINI_API_KEY":         "",
+		"GEMINI_BASE_URL":        "",
+		"GEMINI_MODEL":           "",
+		"GEMINI_VERIFY_MODEL":    "",
 		"LLM_MONTHLY_BUDGET_USD": "",
 		"REVIEW_MAX_DIFF_TOKENS": "",
 
@@ -86,6 +91,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"redis port":       {"REDIS_ADDR", "localhost", "host:port"},
 		"workers":          {"WORKER_CONCURRENCY", "0", "WORKER_CONCURRENCY"},
 		"reviews":          {"REVIEW_CONCURRENCY", "many", "REVIEW_CONCURRENCY"},
+		"llm provider":     {"LLM_PROVIDER", "unknown", "LLM_PROVIDER"},
 		"app id":           {"GITHUB_APP_ID", "abc", "GITHUB_APP_ID"},
 		"github url":       {"GITHUB_API_URL", "ftp://x", "GITHUB_API_URL"},
 		"key not pem":      {"GITHUB_PRIVATE_KEY", "secret-material", "not PEM"},
@@ -97,7 +103,8 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"session key":      {"SESSION_KEY", "c2hvcnQ=", "SESSION_KEY"},
 		"budget":           {"LLM_MONTHLY_BUDGET_USD", "-1", "LLM_MONTHLY_BUDGET_USD"},
 		"diff tokens":      {"REVIEW_MAX_DIFF_TOKENS", "5", "REVIEW_MAX_DIFF_TOKENS"},
-		"llm url":          {"LLM_BASE_URL", "nope", "LLM_BASE_URL"},
+		"llm url":          {"GEMINI_BASE_URL", "nope", "GEMINI_BASE_URL"},
+		"gemini effort":    {"LLM_EFFORT", "xhigh", "when LLM_PROVIDER is gemini"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -227,6 +234,7 @@ func TestGitHubRequiredOutsideDevelopment(t *testing.T) {
 
 func TestLLMDefaults(t *testing.T) {
 	setValid(t)
+	t.Setenv("LLM_PROVIDER", "anthropic")
 	t.Setenv("LLM_MODEL", "claude-sonnet-5-5")
 	t.Setenv("LLM_MONTHLY_BUDGET_USD", "12.5")
 
@@ -240,6 +248,46 @@ func TestLLMDefaults(t *testing.T) {
 	}
 	if err := cfg.RequireLLM(); err == nil {
 		t.Error("an API key must be required outside development")
+	}
+}
+
+func TestGeminiLLMConfiguration(t *testing.T) {
+	setValid(t)
+	t.Setenv("GEMINI_API_KEY", "gemini-test-key")
+	t.Setenv("GEMINI_MODEL", "gemini-3.8-flash")
+	t.Setenv("LLM_EFFORT", "medium")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLM.Provider != "gemini" || cfg.LLM.APIKey != "gemini-test-key" ||
+		cfg.LLM.Model != "gemini-3.8-flash" || cfg.LLM.VerifyModel != "gemini-3.8-flash" ||
+		cfg.LLM.Effort != "medium" {
+		t.Errorf("unexpected Gemini config %+v", cfg.LLM)
+	}
+	if err := cfg.RequireLLM(); err != nil {
+		t.Error(err)
+	}
+
+	t.Setenv("GEMINI_API_KEY", "")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.RequireLLM(); err == nil || !strings.Contains(err.Error(), "GEMINI_API_KEY") {
+		t.Errorf("got %v, want the Gemini key requirement", err)
+	}
+}
+
+func TestLLMProviderDefaultsToGemini(t *testing.T) {
+	setValid(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLM.Provider != "gemini" || cfg.LLM.Model != defaultGeminiModel || cfg.LLM.VerifyModel != defaultGeminiModel {
+		t.Errorf("unexpected default provider configuration %+v", cfg.LLM)
 	}
 }
 

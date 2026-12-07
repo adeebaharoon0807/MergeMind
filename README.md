@@ -3,9 +3,10 @@
 AI pull request reviewer for GitHub, written in Go.
 
 Status: foundation, job queue, GitHub App integration, review engine,
-publishing and the product API. Pull requests are reviewed by Claude, the
-results are posted as a GitHub review with inline comments and a "MergeMind"
-check, and a dashboard can log in with GitHub to see and configure reviews.
+publishing and the product API. Pull requests are reviewed by the configured
+AI provider (Gemini by default). Results are posted as a GitHub review with
+inline comments and a "MergeMind" check, and a dashboard can log in with GitHub
+to see and configure reviews.
 
 ## Run locally
 
@@ -48,7 +49,7 @@ If a port is taken, change it in `.env`. `POSTGRES_PORT` must match
 | `internal/github` | GitHub App client: JWT, installation tokens, webhook signatures |
 | `internal/webhook` | Turns stored deliveries into database state and review runs |
 | `internal/diff` | Parses patches and maps line numbers |
-| `internal/llm` | Model client (Claude), prices and cost |
+| `internal/llm` | Model clients, prices and cost |
 | `internal/review` | Review engine: file selection, prompts, verification, findings, publishing |
 | `internal/auth` | Dashboard sessions, OAuth state, and what each user can see |
 | `web` | React + TypeScript dashboard UI |
@@ -129,6 +130,12 @@ A `review:run` task:
    inline comments, up to `max_comments`; the rest go in the summary.
 6. Stores the findings and the cost, settles the budget, and queues
    `review:publish`.
+
+Gemini is selected by default. Configure it in `.env` with
+`LLM_PROVIDER=gemini`, `GEMINI_API_KEY`, and `GEMINI_MODEL=gemini-3.8-flash`.
+The verification model defaults to the same model. `LLM_EFFORT` accepts
+`low`, `medium`, or `high` for Gemini. Anthropic is available only when
+explicitly selected with `LLM_PROVIDER=anthropic`.
 
 ## Publishing
 

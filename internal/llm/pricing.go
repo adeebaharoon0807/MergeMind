@@ -11,8 +11,8 @@ type Price struct {
 	Input, Output, CacheRead, CacheWrite float64
 }
 
-// Anthropic first-party prices. Cache writes use the 5-minute TTL rate of
-// 1.25x input. Update this table when prices change.
+// Anthropic cache writes use the 5-minute TTL rate of 1.25x input. Gemini 3.8
+// Flash uses the standard paid tier through 2026-12-31. Update when prices change.
 var prices = map[string]Price{
 	"claude-fable-5-2":  {Input: 8, Output: 40, CacheRead: 0.20, CacheWrite: 10},
 	"claude-opus-5-5":   {Input: 4, Output: 20, CacheRead: 0.20, CacheWrite: 5},
@@ -20,6 +20,7 @@ var prices = map[string]Price{
 	"claude-sonnet-5-5": {Input: 2, Output: 10, CacheRead: 0.10, CacheWrite: 2.50},
 	"claude-sonnet-5":   {Input: 2, Output: 10, CacheRead: 0.20, CacheWrite: 2.50},
 	"claude-haiku-5-5":  {Input: 0.10, Output: 0.50, CacheRead: 0.01, CacheWrite: 0.125},
+	"gemini-3.8-flash":  {Input: 0.75, Output: 3.75, CacheRead: 0.075},
 }
 
 // PriceOf returns a model's price. Budgets cannot be enforced for a model
