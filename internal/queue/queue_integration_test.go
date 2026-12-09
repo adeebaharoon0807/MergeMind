@@ -175,6 +175,23 @@ func TestRateLimitDoesNotUseRetries(t *testing.T) {
 	}
 }
 
+func TestDailyQuotaDeferralExtendsTaskAge(t *testing.T) {
+	e := newEnv(t)
+	id := e.enqueue(t, TaskRunReview, 0)
+	before := e.message(t, id).AvailableAt
+	e.start(t, map[TaskType]Handler{TaskRunReview: func(context.Context, []byte) error {
+		return &RetryAfterError{
+			After:             time.Hour,
+			PreserveOutboxAge: true,
+			Err:               errors.New("Gemini daily request quota exhausted"),
+		}
+	}})
+
+	eventually(t, 10*time.Second, "outbox age deferral", func() bool {
+		return e.message(t, id).AvailableAt.After(before.Add(50 * time.Minute))
+	})
+}
+
 func TestFailureIsRetried(t *testing.T) {
 	e := newEnv(t)
 	var attempts atomic.Int32

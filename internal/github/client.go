@@ -30,6 +30,9 @@ var (
 	ErrNotFound = errors.New("github: not found")
 	// ErrUnauthorized means GitHub rejected the credentials.
 	ErrUnauthorized = errors.New("github: unauthorized")
+	// ErrAppAuthorizationRequired means the user token is not authorized to
+	// access this GitHub App's installations.
+	ErrAppAuthorizationRequired = errors.New("github: user token is not authorized for this app")
 	// ErrUnprocessable means GitHub understood the request but refused its
 	// content, such as a review comment on a line outside the diff.
 	ErrUnprocessable = errors.New("github: unprocessable")
@@ -154,6 +157,10 @@ func responseError(resp *http.Response) error {
 
 	if wait, limited := rateLimitWait(resp, body.Message, time.Now()); limited {
 		return &RateLimitError{RetryAfter: wait}
+	}
+	if resp.StatusCode == http.StatusForbidden &&
+		strings.Contains(strings.ToLower(body.Message), "access token authorized to a github app") {
+		return ErrAppAuthorizationRequired
 	}
 
 	switch resp.StatusCode {

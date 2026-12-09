@@ -45,6 +45,13 @@ func RequireSession(sessions *auth.Sessions, resolver *auth.Resolver, log *slog.
 			abort(c, http.StatusUnauthorized, "Your GitHub authorization ended; log in again")
 			return
 		}
+		if errors.Is(err, auth.ErrAppAuthorizationRequired) {
+			if deleteErr := sessions.Delete(c.Request.Context(), id); deleteErr != nil {
+				log.Error("could not delete unauthorized GitHub session", "request_id", c.GetString(RequestIDKey), "error", deleteErr)
+			}
+			abort(c, http.StatusUnauthorized, "Your GitHub authorization is not linked to this app; log in again")
+			return
+		}
 		if err != nil {
 			log.Error("could not load access from GitHub", "request_id", c.GetString(RequestIDKey), "error", err)
 			abort(c, http.StatusServiceUnavailable, "Could not reach GitHub")

@@ -60,6 +60,16 @@ func (e *RateLimitError) Error() string {
 }
 func (e *RateLimitError) Unwrap() error { return e.Err }
 
+// DailyQuotaError means Gemini's per-day request quota is exhausted. ResetAt
+// is when the worker should let queued work try again.
+type DailyQuotaError struct {
+	ResetAt time.Time
+}
+
+func (e *DailyQuotaError) Error() string {
+	return fmt.Sprintf("llm: Gemini daily request quota exhausted; queued review will retry after %s (Pacific time)", e.ResetAt.Format(time.RFC3339))
+}
+
 // IncompleteError means the model answered but the output cannot be used:
 // a refusal, or output cut off at the token limit. The response is still
 // returned so its cost can be recorded.

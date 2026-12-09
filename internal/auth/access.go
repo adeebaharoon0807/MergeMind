@@ -97,6 +97,10 @@ func (a *Access) Repository(repositoryID int64) (ia *InstallationAccess, level L
 // session must end.
 var ErrTokenRevoked = errors.New("GitHub token is no longer valid")
 
+// ErrAppAuthorizationRequired means the user must authorize this GitHub App
+// again before their session can access installations.
+var ErrAppAuthorizationRequired = errors.New("GitHub App authorization is required")
+
 // Resolver works out a session's access from GitHub and caches it.
 type Resolver struct {
 	store    *repository.Store
@@ -118,6 +122,9 @@ func (r *Resolver) Resolve(ctx context.Context, sessionID string, sess *Session)
 	access, err := r.compute(ctx, sess.Token)
 	if errors.Is(err, github.ErrUnauthorized) {
 		return nil, ErrTokenRevoked
+	}
+	if errors.Is(err, github.ErrAppAuthorizationRequired) {
+		return nil, ErrAppAuthorizationRequired
 	}
 	if err != nil {
 		return nil, err

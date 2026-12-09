@@ -84,12 +84,27 @@ func run() error {
 	} else {
 		log.Warn("GitHub App credentials are not set; deliveries that need the GitHub API will fail")
 	}
+	var llmClient llm.Client
+	apiKeyName := "GEMINI_API_KEY"
+	switch cfg.LLM.Provider {
+	case "gemini":
+		llmClient = llm.NewGeminiWithOptions(cfg.LLM.APIKey, cfg.LLM.BaseURL, llm.GeminiOptions{
+			RequestsPerMinute: cfg.LLM.GeminiRequestsPerMinute,
+			RequestsPerDay:    cfg.LLM.GeminiRequestsPerDay,
+			MaxRetries:        cfg.LLM.GeminiMaxRetries,
+		})
+	case "anthropic":
+		apiKeyName = "LLM_API_KEY"
+		llmClient = llm.NewAnthropic(cfg.LLM.APIKey, cfg.LLM.BaseURL)
+	default:
+		return fmt.Errorf("unsupported LLM provider %q", cfg.LLM.Provider)
+	}
 	if cfg.LLM.APIKey == "" {
-		log.Warn("LLM_API_KEY is not set; reviews will fail")
+		log.Warn(apiKeyName + " is not set; reviews will fail")
 	}
 	processor := webhook.NewProcessor(store, app, log, cfg.GitHubAppSlug)
 
-	engine := review.NewEngine(llm.NewAnthropic(cfg.LLM.APIKey, cfg.LLM.BaseURL), review.EngineConfig{
+	engine := review.NewEngine(llmClient, review.EngineConfig{
 		ReviewModel: cfg.LLM.Model,
 		VerifyModel: cfg.LLM.VerifyModel,
 		Effort:      cfg.LLM.Effort,

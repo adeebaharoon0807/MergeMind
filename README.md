@@ -3,13 +3,14 @@
 AI pull request reviewer for GitHub, written in Go.
 
 Status: foundation, job queue, GitHub App integration, review engine,
-publishing and the product API. Pull requests are reviewed by Claude, the
-results are posted as a GitHub review with inline comments and a "MergeMind"
-check, and a dashboard can log in with GitHub to see and configure reviews.
+publishing and the product API. Pull requests are reviewed by the configured
+AI provider (Gemini by default). Results are posted as a GitHub review with
+inline comments and a "MergeMind" check, and a dashboard can log in with GitHub
+to see and configure reviews.
 
 ## Run locally
 
-Requires Go 1.27.4+ and Docker.
+Requires Go 1.27.4+, Docker, and Node.js 22+.
 
 ```sh
 make up           # creates .env, starts Postgres and Redis
@@ -18,7 +19,19 @@ make run-api      # http://localhost:9090
 make run-worker   # in a second terminal
 ```
 
-Check it with `curl localhost:9090/readyz`. Run `make help` for all commands.
+In another terminal, start the dashboard:
+
+```sh
+cd web
+npm install
+npm run dev       # http://localhost:5173
+```
+
+Set `DASHBOARD_ORIGIN=http://localhost:5173` in `.env`, configure the GitHub
+OAuth callback as `http://localhost:9090/auth/github/callback`, then open
+`http://localhost:5173`. The dashboard proxies API and authentication requests
+to the local API server. Check the API with `curl localhost:9090/readyz`.
+Run `make help` for backend commands.
 
 If a port is taken, change it in `.env`. `POSTGRES_PORT` must match
 `DATABASE_URL`, and `REDIS_PORT` must match `REDIS_ADDR`.
@@ -36,9 +49,10 @@ If a port is taken, change it in `.env`. `POSTGRES_PORT` must match
 | `internal/github` | GitHub App client: JWT, installation tokens, webhook signatures |
 | `internal/webhook` | Turns stored deliveries into database state and review runs |
 | `internal/diff` | Parses patches and maps line numbers |
-| `internal/llm` | Model client (Claude), prices and cost |
+| `internal/llm` | Model clients, prices and cost |
 | `internal/review` | Review engine: file selection, prompts, verification, findings, publishing |
 | `internal/auth` | Dashboard sessions, OAuth state, and what each user can see |
+| `web` | React + TypeScript dashboard UI |
 | `api/openapi.yaml` | Product API specification |
 | `internal/platform` | Postgres, Redis and logging setup |
 | `migrations` | SQL migrations, embedded in `cmd/migrate` |
@@ -67,6 +81,9 @@ If a port is taken, change it in `.env`. `POSTGRES_PORT` must match
    - Set `GITHUB_APP_SLUG` to the App's URL name (the last part of its public
      page URL).
 2. Generate a private key and set `GITHUB_APP_ID` and `GITHUB_PRIVATE_KEY_PATH`.
+   For dashboard login, set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` from
+   this same App's **General** settings. Install the App on the GitHub accounts
+   whose repositories should be available.
 3. Forward webhooks to the API:
    `npx smee-client --url https://smee.io/CHANNEL --target http://localhost:9090/webhooks/github`
 4. Install the App on a test repository and open a pull request. A
@@ -74,6 +91,12 @@ If a port is taken, change it in `.env`. `POSTGRES_PORT` must match
 
 Redeliver an event from the App's **Advanced** tab to check that duplicates
 are ignored.
+
+If `/api/v1/me` reports that the access token must be authorized to a GitHub
+App, sign out and log in again so GitHub issues a user token for this App.
+Confirm the Client ID and secret are from the same App as `GITHUB_APP_ID` and
+its private key. The App JWT is used for App endpoints; user installation
+visibility uses the user token created during dashboard login.
 
 ## Webhook processing
 
@@ -107,6 +130,19 @@ A `review:run` task:
    inline comments, up to `max_comments`; the rest go in the summary.
 6. Stores the findings and the cost, settles the budget, and queues
    `review:publish`.
+
+Gemini is selected by default. Configure it in `.env` with
+`LLM_PROVIDER=gemini`, `GEMINI_API_KEY`, and `GEMINI_MODEL=gemini-3.8-flash`.
+The verification model defaults to the same model. `LLM_EFFORT` accepts
+`low`, `medium`, or `high` for Gemini. Anthropic is available only when
+explicitly selected with `LLM_PROVIDER=anthropic`.
+
+Gemini requests share a per-worker limiter: at most 3 requests per minute and
+one in flight. `GEMINI_REQUESTS_PER_MINUTE` can lower that cap; the default
+`GEMINI_REQUESTS_PER_DAY=20` can also be lowered when the Google project is
+shared with other API usage. `GEMINI_MAX_RETRIES` controls bounded retries for
+transient 429/5xx errors. Daily-quota errors defer reviews until Google's
+midnight-Pacific reset, keeping those tasks in the queue.
 
 ## Publishing
 
@@ -182,7 +218,15 @@ recorded in `audit_log`.
 To set up login on the development App: in the App settings, note the Client
 ID, generate a client secret, and add the callback URL
 `{PUBLIC_URL}/auth/github/callback`. Fill in the dashboard variables in
-`.env`, then open `http://localhost:9090/auth/github/login`.
+`.env`, start the dashboard with `npm run dev` from `web/`, then open the
+dashboard origin (by default `http://localhost:5173`).
+
+For a separate static deployment, run `npm run build` in `web/` and serve
+`web/dist`. Set `VITE_API_BASE_URL` to the API's public URL at build time and
+set the API's `DASHBOARD_ORIGIN` to the static site's exact origin. Serve the
+UI and API on the same site (for example, sibling subdomains) or proxy the API
+under the UI's origin so the session cookie is sent. The API must be reachable
+over HTTPS and allow that origin.
 
 ## Repository settings file
 

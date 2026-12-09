@@ -429,6 +429,15 @@ func notReviewable(rc *repository.ReviewContext) string {
 // asRetryAfter turns a rate limit into a delayed retry that does not use up
 // the task's retries. It returns nil for any other error.
 func asRetryAfter(err error) error {
+	var dailyQuota *llm.DailyQuotaError
+	if errors.As(err, &dailyQuota) {
+		wait := time.Until(dailyQuota.ResetAt)
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return &queue.RetryAfterError{After: wait, PreserveOutboxAge: true, Err: err}
+	}
+
 	var llmLimit *llm.RateLimitError
 	if errors.As(err, &llmLimit) {
 		return &queue.RetryAfterError{After: llmLimit.RetryAfter, Err: err}

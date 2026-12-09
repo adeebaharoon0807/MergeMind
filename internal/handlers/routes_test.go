@@ -63,6 +63,7 @@ func TestReadyFailsWithoutLeakingDetails(t *testing.T) {
 	}
 }
 
+
 func TestPanicReturnsJSONAndIsLogged(t *testing.T) {
 	var logs bytes.Buffer
 	router := newTestRouter(t, &logs, nil)

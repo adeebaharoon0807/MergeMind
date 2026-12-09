@@ -140,6 +140,14 @@ func (w *Worker) track(handler Handler) asynq.HandlerFunc {
 		}
 
 		if err := handler(ctx, task.Payload()); err != nil {
+			var retryAfter *RetryAfterError
+			if errors.As(err, &retryAfter) && retryAfter.PreserveOutboxAge {
+				saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				if deferErr := w.store.DeferOutbox(saveCtx, id, retryAfter.After); deferErr != nil {
+					return errors.Join(err, fmt.Errorf("defer outbox task age: %w", deferErr))
+				}
+			}
 			return err
 		}
 
