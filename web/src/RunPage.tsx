@@ -130,8 +130,8 @@ export default function RunPage({
             {findings.length === 0 ? (
               <EmptyState
                 icon={<CheckCircle2 size={20} />}
-                title={visibleCount === 0 ? "No actionable findings" : "No findings to show"}
-                description={visibleCount === 0 ? "MergeMind did not find any issues that passed the configured review thresholds." : "Try showing rejected findings to see what the verifier filtered out."}
+                title={run.findings.length === 0 ? "No actionable findings" : "No findings to show"}
+                description={run.findings.length === 0 ? "MergeMind did not find any issues that passed the configured review thresholds." : "Try showing rejected findings to see what the verifier filtered out."}
               />
             ) : (
               <div className="finding-list">
