@@ -31,7 +31,10 @@ func serveGemini(t *testing.T, handler http.HandlerFunc) *Gemini {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	return NewGemini("private-gemini-key", server.URL)
+	client := NewGemini("private-gemini-key", server.URL)
+	client.maxRetries = 0
+	client.limiter.minuteWindow = 0
+	return client
 }
 
 func geminiRequest() Request {

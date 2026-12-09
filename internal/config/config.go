@@ -87,6 +87,10 @@ type LLMConfig struct {
 	Model       string
 	VerifyModel string
 	Effort      string
+	// Gemini limits are per worker process; concurrency is fixed at one.
+	GeminiRequestsPerMinute int
+	GeminiRequestsPerDay    int
+	GeminiMaxRetries        int
 	// MonthlyBudgetMicroUSD is the default spending limit for each tenant.
 	MonthlyBudgetMicroUSD int64
 	// MaxDiffTokens caps how much of a pull request one run reviews.
@@ -243,6 +247,21 @@ func (c *Config) loadLLM() []error {
 		c.LLM.BaseURL = os.Getenv("GEMINI_BASE_URL")
 		c.LLM.Model = getEnv("GEMINI_MODEL", defaultGeminiModel)
 		c.LLM.VerifyModel = getEnv("GEMINI_VERIFY_MODEL", c.LLM.Model)
+		for _, setting := range []struct {
+			key, fallback string
+			min, max      int
+			target        *int
+		}{
+			{"GEMINI_REQUESTS_PER_MINUTE", "3", 1, 3, &c.LLM.GeminiRequestsPerMinute},
+			{"GEMINI_REQUESTS_PER_DAY", "20", 1, 20, &c.LLM.GeminiRequestsPerDay},
+			{"GEMINI_MAX_RETRIES", "2", 0, 2, &c.LLM.GeminiMaxRetries},
+		} {
+			n, err := strconv.Atoi(getEnv(setting.key, setting.fallback))
+			if err != nil || n < setting.min || n > setting.max {
+				errs = append(errs, fmt.Errorf("%s must be between %d and %d", setting.key, setting.min, setting.max))
+			}
+			*setting.target = n
+		}
 	default:
 		errs = append(errs, errors.New("LLM_PROVIDER must be gemini or anthropic"))
 	}

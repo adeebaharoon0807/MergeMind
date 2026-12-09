@@ -72,8 +72,8 @@ var taskConfigs = map[TaskType]taskConfig{
 	TaskSyncInstallation: {QueueMaintenance, 10, 5 * time.Minute},
 }
 
-// maxTaskAge stops a task that only ever hits rate limits, which do not use up
-// retries, from running forever.
+// maxTaskAge stops stale tasks. Daily-quota deferrals refresh AvailableAt so
+// queued reviews stay valid until their quota window resets.
 const maxTaskAge = 24 * time.Hour
 
 // Enqueue records a task to run after delay. Pass the transaction store of the
@@ -103,8 +103,9 @@ func IsLastAttempt(ctx context.Context) bool {
 // RetryAfterError reports a rate limit or a full concurrency slot. The task
 // runs again after the delay without using up a retry.
 type RetryAfterError struct {
-	After time.Duration
-	Err   error
+	After             time.Duration
+	PreserveOutboxAge bool
+	Err               error
 }
 
 func (e *RetryAfterError) Error() string { return e.Err.Error() }

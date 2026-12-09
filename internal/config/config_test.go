@@ -36,18 +36,21 @@ func setValid(t *testing.T) {
 		"GITHUB_API_URL":          "",
 		"GITHUB_APP_SLUG":         "",
 
-		"LLM_API_KEY":            "",
-		"LLM_PROVIDER":           "",
-		"LLM_BASE_URL":           "",
-		"LLM_MODEL":              "",
-		"LLM_VERIFY_MODEL":       "",
-		"LLM_EFFORT":             "",
-		"GEMINI_API_KEY":         "",
-		"GEMINI_BASE_URL":        "",
-		"GEMINI_MODEL":           "",
-		"GEMINI_VERIFY_MODEL":    "",
-		"LLM_MONTHLY_BUDGET_USD": "",
-		"REVIEW_MAX_DIFF_TOKENS": "",
+		"LLM_API_KEY":                "",
+		"LLM_PROVIDER":               "",
+		"LLM_BASE_URL":               "",
+		"LLM_MODEL":                  "",
+		"LLM_VERIFY_MODEL":           "",
+		"LLM_EFFORT":                 "",
+		"GEMINI_API_KEY":             "",
+		"GEMINI_BASE_URL":            "",
+		"GEMINI_MODEL":               "",
+		"GEMINI_VERIFY_MODEL":        "",
+		"GEMINI_REQUESTS_PER_MINUTE": "",
+		"GEMINI_REQUESTS_PER_DAY":    "",
+		"GEMINI_MAX_RETRIES":         "",
+		"LLM_MONTHLY_BUDGET_USD":     "",
+		"REVIEW_MAX_DIFF_TOKENS":     "",
 
 		"GITHUB_CLIENT_ID":     "",
 		"GITHUB_CLIENT_SECRET": "",
@@ -105,12 +108,15 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"diff tokens":      {"REVIEW_MAX_DIFF_TOKENS", "5", "REVIEW_MAX_DIFF_TOKENS"},
 		"llm url":          {"GEMINI_BASE_URL", "nope", "GEMINI_BASE_URL"},
 		"gemini effort":    {"LLM_EFFORT", "xhigh", "when LLM_PROVIDER is gemini"},
+		"gemini rpm":       {"GEMINI_REQUESTS_PER_MINUTE", "4", "between 1 and 3"},
+		"gemini rpd":       {"GEMINI_REQUESTS_PER_DAY", "21", "between 1 and 20"},
+		"gemini retries":   {"GEMINI_MAX_RETRIES", "3", "between 0 and 2"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			setValid(t)
 			t.Setenv(tt.key, tt.value)
-			if _, err := Load(); err == nil || !strings.Contains(err.Error(), tt.want) {
+			if _, err := Load(); err == nil || (tt.want != "" && !strings.Contains(err.Error(), tt.want)) {
 				t.Errorf("got error %v, want it to contain %q", err, tt.want)
 			}
 		})
@@ -263,7 +269,8 @@ func TestGeminiLLMConfiguration(t *testing.T) {
 	}
 	if cfg.LLM.Provider != "gemini" || cfg.LLM.APIKey != "gemini-test-key" ||
 		cfg.LLM.Model != "gemini-3.8-flash" || cfg.LLM.VerifyModel != "gemini-3.8-flash" ||
-		cfg.LLM.Effort != "medium" {
+		cfg.LLM.Effort != "medium" || cfg.LLM.GeminiRequestsPerMinute != 3 ||
+		cfg.LLM.GeminiRequestsPerDay != 20 || cfg.LLM.GeminiMaxRetries != 2 {
 		t.Errorf("unexpected Gemini config %+v", cfg.LLM)
 	}
 	if err := cfg.RequireLLM(); err != nil {

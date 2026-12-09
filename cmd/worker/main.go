@@ -88,7 +88,11 @@ func run() error {
 	apiKeyName := "GEMINI_API_KEY"
 	switch cfg.LLM.Provider {
 	case "gemini":
-		llmClient = llm.NewGemini(cfg.LLM.APIKey, cfg.LLM.BaseURL)
+		llmClient = llm.NewGeminiWithOptions(cfg.LLM.APIKey, cfg.LLM.BaseURL, llm.GeminiOptions{
+			RequestsPerMinute: cfg.LLM.GeminiRequestsPerMinute,
+			RequestsPerDay:    cfg.LLM.GeminiRequestsPerDay,
+			MaxRetries:        cfg.LLM.GeminiMaxRetries,
+		})
 	case "anthropic":
 		apiKeyName = "LLM_API_KEY"
 		llmClient = llm.NewAnthropic(cfg.LLM.APIKey, cfg.LLM.BaseURL)

@@ -163,6 +163,21 @@ func (s *Store) FailOutbox(ctx context.Context, id, reason string) error {
 		Updates(map[string]any{"failed_at": gorm.Expr("NOW()"), "last_error": reason}).Error
 }
 
+// DeferOutbox extends a task's age window to its next scheduled attempt.
+func (s *Store) DeferOutbox(ctx context.Context, id string, delay time.Duration) error {
+	res := s.db.WithContext(ctx).Model(&models.OutboxMessage{}).
+		Where("id = ? AND completed_at IS NULL AND failed_at IS NULL", id).
+		Update("available_at", gorm.Expr("NOW() + make_interval(secs => ?)", delay.Seconds()))
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrNotFound
+	}
+
+	return nil
+}
+
 // UnfinishedOutbox returns messages sent more than age ago that have neither
 // finished nor failed, least recently checked first, and marks them checked.
 func (s *Store) UnfinishedOutbox(ctx context.Context, age time.Duration, limit int) ([]models.OutboxMessage, error) {

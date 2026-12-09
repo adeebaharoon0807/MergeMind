@@ -137,6 +137,13 @@ The verification model defaults to the same model. `LLM_EFFORT` accepts
 `low`, `medium`, or `high` for Gemini. Anthropic is available only when
 explicitly selected with `LLM_PROVIDER=anthropic`.
 
+Gemini requests share a per-worker limiter: at most 3 requests per minute and
+one in flight. `GEMINI_REQUESTS_PER_MINUTE` can lower that cap; the default
+`GEMINI_REQUESTS_PER_DAY=20` can also be lowered when the Google project is
+shared with other API usage. `GEMINI_MAX_RETRIES` controls bounded retries for
+transient 429/5xx errors. Daily-quota errors defer reviews until Google's
+midnight-Pacific reset, keeping those tasks in the queue.
+
 ## Publishing
 
 `review:publish` posts one GitHub review per run, with the event `COMMENT`,
