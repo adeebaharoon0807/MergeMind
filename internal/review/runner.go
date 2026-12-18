@@ -102,8 +102,7 @@ func (r *Runner) Handle(ctx context.Context, payload []byte) error {
 	}
 
 	if permanent(err) || queue.IsLastAttempt(ctx) {
-		log.Error("review failed", "error", err)
-		return r.finish(context.WithoutCancel(ctx), rc.Run.ID, models.RunFailed, failureReason(err))
+		return r.failRun(context.WithoutCancel(ctx), rc.Run.ID, failureReason(err))
 	}
 
 	log.Warn("review attempt failed and will be retried", "error", err)
@@ -188,7 +187,7 @@ func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *
 	}
 
 	info := PRInfo{
-		Repo: repo, Number: rc.PullRequest.Number, Title: detail.Title, Body: detail.Body,
+		RunID: rc.Run.ID, Repo: repo, Number: rc.PullRequest.Number, Title: detail.Title, Body: detail.Body,
 		Author: detail.User.Login, BaseRef: detail.Base.Ref,
 	}
 	log.Info("review started", "mode", mode, "files", len(selected), "batches", len(batches),
@@ -373,6 +372,58 @@ func (r *Runner) settle(ctx context.Context, runID int64) error {
 	return r.store.Transaction(ctx, func(tx *repository.Store) error {
 		return settleAndClose(ctx, tx, runID)
 	})
+}
+
+// FinalizeTaskFailure fails a review when its queue task cannot be retried or
+// has expired before the runner could handle it.
+func (r *Runner) FinalizeTaskFailure(ctx context.Context, payload []byte, reason string) error {
+	var task queue.RunReviewPayload
+	if err := queue.DecodePayload(payload, &task); err != nil {
+		return err
+	}
+	return r.failRun(ctx, task.RunID, reason)
+}
+
+func (r *Runner) failRun(ctx context.Context, runID int64, reason string) error {
+	finalized := false
+	err := r.store.Transaction(ctx, func(tx *repository.Store) error {
+		rc, err := tx.ReviewContext(ctx, runID)
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch rc.Run.Status {
+		case models.RunQueued, models.RunRunning:
+			if err := tx.TransitionRun(ctx, runID, rc.Run.Status, models.RunFailed, reason); errors.Is(err, repository.ErrConflict) {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			finalized = true
+		case models.RunFailed, models.RunSkipped, models.RunSuperseded:
+			// A prior terminal transition may have raced task failure before
+			// its reservation was settled.
+			return tx.SettleRun(ctx, runID)
+		default:
+			return nil
+		}
+		if err := tx.SettleRun(ctx, runID); err != nil {
+			return err
+		}
+		if _, err := queue.Enqueue(ctx, tx, queue.TaskPublishReview, queue.RunReviewPayload{RunID: runID}, 0); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if finalized {
+		r.log.Error("review run failed permanently", "run_id", runID, "reason", reason)
+	}
+	return nil
 }
 
 // settleAndClose settles a finished run's budget and queues the task that

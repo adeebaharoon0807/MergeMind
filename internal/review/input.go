@@ -22,6 +22,7 @@ const (
 
 // PRInfo is the pull request text shown to the model.
 type PRInfo struct {
+	RunID   int64
 	Repo    string
 	Number  int
 	Title   string

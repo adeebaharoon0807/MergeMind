@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/adeebaharoon0807/MergeMind/internal/diff"
 	"github.com/adeebaharoon0807/MergeMind/internal/llm"
@@ -37,6 +39,7 @@ type EngineConfig struct {
 	Effort          string
 	MaxOutputTokens int64
 	Parallelism     int
+	Logger          *slog.Logger
 }
 
 // Engine turns batches of diffs into verified findings. It has no database or
@@ -44,6 +47,7 @@ type EngineConfig struct {
 type Engine struct {
 	llm llm.Client
 	cfg EngineConfig
+	log *slog.Logger
 }
 
 func NewEngine(client llm.Client, cfg EngineConfig) *Engine {
@@ -57,7 +61,12 @@ func NewEngine(client llm.Client, cfg EngineConfig) *Engine {
 		cfg.VerifyModel = cfg.ReviewModel
 	}
 
-	return &Engine{llm: client, cfg: cfg}
+	log := cfg.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+
+	return &Engine{llm: client, cfg: cfg, log: log}
 }
 
 // Recorder is told about every model response, including unusable ones, so
@@ -98,6 +107,8 @@ func (e *Engine) EstimateMicro(batches []Batch) (int64, error) {
 // Run reviews the batches. prior holds fingerprints of findings already
 // published on this pull request, which are not repeated.
 func (e *Engine) Run(ctx context.Context, pr PRInfo, settings Settings, batches []Batch, prior map[string]bool, record Recorder) (*Result, error) {
+	engineStarted := time.Now()
+	e.log.Info("review engine started", "run_id", pr.RunID, "batches", len(batches), "model", e.cfg.ReviewModel)
 	files := map[string]*FileInput{}
 	for _, b := range batches {
 		for _, f := range b.Files {
@@ -118,20 +129,32 @@ func (e *Engine) Run(ctx context.Context, pr PRInfo, settings Settings, batches 
 	g.SetLimit(e.cfg.Parallelism)
 	for i, batch := range batches {
 		g.Go(func() error {
+			started := time.Now()
+			e.log.Info("review batch started", "run_id", pr.RunID, "batch_index", i+1,
+				"batch_count", len(batches), "files", len(batch.Files), "model", e.cfg.ReviewModel)
 			var out reviewOutput
-			ok, err := e.complete(gctx, StageReview, e.cfg.ReviewModel, reviewSystemPrompt, reviewPrompt(pr, settings, batch), reviewSchema, &out, record)
+			ok, err := e.complete(gctx, StageReview, e.cfg.ReviewModel, reviewSystemPrompt,
+				reviewPrompt(pr, settings, batch), reviewSchema, &out, record, pr.RunID, i+1, len(batches))
 			if err != nil {
+				e.log.Warn("review batch failed", "run_id", pr.RunID, "batch_index", i+1,
+					"batch_count", len(batches), "model", e.cfg.ReviewModel, "duration", time.Since(started), "error", err)
 				return err
 			}
 			if !ok {
+				e.log.Warn("review batch completed without usable output", "run_id", pr.RunID, "batch_index", i+1,
+					"batch_count", len(batches), "model", e.cfg.ReviewModel, "duration", time.Since(started))
 				note(fmt.Sprintf("These files could not be reviewed: %s.", batchPaths(batch)))
 				return nil
 			}
 			outputs[i] = &out
+			e.log.Info("review batch completed", "run_id", pr.RunID, "batch_index", i+1,
+				"batch_count", len(batches), "model", e.cfg.ReviewModel, "duration", time.Since(started),
+				"findings", len(out.Findings))
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
+		e.log.Warn("review engine failed", "run_id", pr.RunID, "duration", time.Since(engineStarted), "error", err)
 		return nil, err
 	}
 
@@ -153,17 +176,25 @@ func (e *Engine) Run(ctx context.Context, pr PRInfo, settings Settings, batches 
 		}
 	}
 	if reviewed == 0 {
+		e.log.Warn("review engine received no usable batch output", "run_id", pr.RunID, "batches", len(batches),
+			"duration", time.Since(engineStarted))
 		return nil, errors.New("no part of the pull request could be reviewed")
 	}
 
 	verdicts, err := e.verify(ctx, pr, files, candidates, record, note)
 	if err != nil {
+		e.log.Warn("review verification failed", "run_id", pr.RunID, "duration", time.Since(engineStarted), "error", err)
 		return nil, err
 	}
 
+	findings := postprocess(candidates, verdicts, files, settings, prior)
+	e.log.Info("finding validation completed", "run_id", pr.RunID, "candidates", len(candidates),
+		"findings", len(findings), "duration", time.Since(engineStarted))
+	e.log.Info("review engine completed", "run_id", pr.RunID, "batches", len(batches),
+		"duration", time.Since(engineStarted))
 	return &Result{
 		Summary:  strings.Join(summaries, "\n\n"),
-		Findings: postprocess(candidates, verdicts, files, settings, prior),
+		Findings: findings,
 		Notes:    notes,
 	}, nil
 }
@@ -176,16 +207,27 @@ func (e *Engine) verify(ctx context.Context, pr PRInfo, files map[string]*FileIn
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(e.cfg.Parallelism)
+	chunkCount := (len(candidates) + verifyChunk - 1) / verifyChunk
 	for start := 0; start < len(candidates); start += verifyChunk {
 		end := min(start+verifyChunk, len(candidates))
 		g.Go(func() error {
+			started := time.Now()
+			batchIndex := start/verifyChunk + 1
+			e.log.Info("verification batch started", "run_id", pr.RunID, "batch_index", batchIndex,
+				"batch_count", chunkCount, "findings", end-start, "model", e.cfg.VerifyModel)
 			var out verifyOutput
 			prompt := verifyPrompt(pr, files, candidates, start, end)
-			ok, err := e.complete(gctx, StageVerify, e.cfg.VerifyModel, verifySystemPrompt, prompt, verifySchema, &out, record)
+			ok, err := e.complete(gctx, StageVerify, e.cfg.VerifyModel, verifySystemPrompt,
+				prompt, verifySchema, &out, record, pr.RunID, batchIndex, chunkCount)
 			if err != nil {
+				e.log.Warn("verification batch failed", "run_id", pr.RunID, "batch_index", batchIndex,
+					"batch_count", chunkCount, "model", e.cfg.VerifyModel, "duration", time.Since(started), "error", err)
 				return err
 			}
 			if !ok {
+				e.log.Warn("verification batch completed without usable output", "run_id", pr.RunID,
+					"batch_index", batchIndex, "batch_count", chunkCount, "model", e.cfg.VerifyModel,
+					"duration", time.Since(started))
 				note("Some findings could not be verified and were left out.")
 				return nil
 			}
@@ -197,6 +239,9 @@ func (e *Engine) verify(ctx context.Context, pr PRInfo, files map[string]*FileIn
 					verdicts[v.ID] = v
 				}
 			}
+			e.log.Info("verification batch completed", "run_id", pr.RunID, "batch_index", batchIndex,
+				"batch_count", chunkCount, "model", e.cfg.VerifyModel, "duration", time.Since(started),
+				"verdicts", len(out.Verdicts))
 			return nil
 		})
 	}
@@ -207,10 +252,12 @@ func (e *Engine) verify(ctx context.Context, pr PRInfo, files map[string]*FileIn
 // complete makes one request. It returns false, without an error, when the
 // response was unusable; errors are reserved for failures worth retrying the
 // whole run for.
-func (e *Engine) complete(ctx context.Context, stage, model, system, user string, schema json.RawMessage, out any, record Recorder) (bool, error) {
+func (e *Engine) complete(ctx context.Context, stage, model, system, user string, schema json.RawMessage,
+	out any, record Recorder, runID int64, batchIndex, batchCount int) (bool, error) {
 	resp, err := e.llm.Complete(ctx, llm.Request{
 		Model: model, System: system, User: user, Schema: schema,
 		MaxTokens: e.cfg.MaxOutputTokens, Effort: e.cfg.Effort,
+		RunID: runID, Stage: stage, BatchIndex: batchIndex, BatchCount: batchCount,
 	})
 
 	var incomplete *llm.IncompleteError
@@ -218,6 +265,9 @@ func (e *Engine) complete(ctx context.Context, stage, model, system, user string
 		if err := record(stage, incomplete.Response); err != nil {
 			return false, err
 		}
+		e.log.Warn("model response was incomplete", "run_id", runID, "stage", stage,
+			"batch_index", batchIndex, "batch_count", batchCount, "model", incomplete.Response.Model,
+			"stop_reason", incomplete.Response.StopReason, "reason", incomplete.Reason)
 		return false, nil
 	}
 	if err != nil {
@@ -227,8 +277,12 @@ func (e *Engine) complete(ctx context.Context, stage, model, system, user string
 		return false, err
 	}
 	if err := json.Unmarshal(resp.JSON, out); err != nil {
+		e.log.Warn("model response JSON parsing failed", "run_id", runID, "stage", stage,
+			"batch_index", batchIndex, "batch_count", batchCount, "model", resp.Model, "error", err)
 		return false, nil
 	}
+	e.log.Debug("model response parsing completed", "run_id", runID, "stage", stage,
+		"batch_index", batchIndex, "batch_count", batchCount, "model", resp.Model)
 
 	return true, nil
 }

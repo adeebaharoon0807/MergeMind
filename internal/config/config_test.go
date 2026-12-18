@@ -49,6 +49,10 @@ func setValid(t *testing.T) {
 		"GEMINI_REQUESTS_PER_MINUTE": "",
 		"GEMINI_REQUESTS_PER_DAY":    "",
 		"GEMINI_MAX_RETRIES":         "",
+		"GROQ_API_KEY":               "",
+		"GROQ_BASE_URL":              "",
+		"GROQ_MODEL":                 "",
+		"GROQ_VERIFY_MODEL":          "",
 		"LLM_MONTHLY_BUDGET_USD":     "",
 		"REVIEW_MAX_DIFF_TOKENS":     "",
 
@@ -284,6 +288,46 @@ func TestGeminiLLMConfiguration(t *testing.T) {
 	}
 	if err := cfg.RequireLLM(); err == nil || !strings.Contains(err.Error(), "GEMINI_API_KEY") {
 		t.Errorf("got %v, want the Gemini key requirement", err)
+	}
+}
+
+func TestGroqLLMConfiguration(t *testing.T) {
+	setValid(t)
+	t.Setenv("LLM_PROVIDER", "groq")
+	t.Setenv("GROQ_API_KEY", "groq-test-key")
+	t.Setenv("GROQ_MODEL", "openai/gpt-oss-120b")
+	t.Setenv("LLM_EFFORT", "high")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLM.Provider != "groq" || cfg.LLM.APIKey != "groq-test-key" ||
+		cfg.LLM.Model != "openai/gpt-oss-120b" || cfg.LLM.VerifyModel != cfg.LLM.Model {
+		t.Errorf("unexpected Groq config %+v", cfg.LLM)
+	}
+	if err := cfg.RequireLLM(); err != nil {
+		t.Error(err)
+	}
+
+	t.Setenv("GROQ_BASE_URL", "nope")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GROQ_BASE_URL") {
+		t.Errorf("got %v, want an invalid Groq base URL error", err)
+	}
+	t.Setenv("GROQ_BASE_URL", "")
+	t.Setenv("LLM_EFFORT", "max")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "when LLM_PROVIDER is groq") {
+		t.Errorf("got %v, want an invalid Groq effort error", err)
+	}
+	t.Setenv("LLM_EFFORT", "high")
+
+	t.Setenv("GROQ_API_KEY", "")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.RequireLLM(); err == nil || !strings.Contains(err.Error(), "GROQ_API_KEY") {
+		t.Errorf("got %v, want the Groq key requirement", err)
 	}
 }
 

@@ -92,10 +92,14 @@ func run() error {
 			RequestsPerMinute: cfg.LLM.GeminiRequestsPerMinute,
 			RequestsPerDay:    cfg.LLM.GeminiRequestsPerDay,
 			MaxRetries:        cfg.LLM.GeminiMaxRetries,
+			Log:               log,
 		})
 	case "anthropic":
 		apiKeyName = "LLM_API_KEY"
 		llmClient = llm.NewAnthropic(cfg.LLM.APIKey, cfg.LLM.BaseURL)
+	case "groq":
+		apiKeyName = "GROQ_API_KEY"
+		llmClient = llm.NewGroq(cfg.LLM.APIKey, cfg.LLM.BaseURL)
 	default:
 		return fmt.Errorf("unsupported LLM provider %q", cfg.LLM.Provider)
 	}
@@ -108,6 +112,7 @@ func run() error {
 		ReviewModel: cfg.LLM.Model,
 		VerifyModel: cfg.LLM.VerifyModel,
 		Effort:      cfg.LLM.Effort,
+		Logger:      log,
 	})
 	runner := review.NewRunner(store, reviewApp, engine, log, review.RunnerConfig{
 		MonthlyBudgetMicroUSD: cfg.LLM.MonthlyBudgetMicroUSD,
@@ -123,6 +128,9 @@ func run() error {
 			queue.TaskSyncInstallation: processor.SyncInstallation,
 			queue.TaskRunReview:        runner.Handle,
 			queue.TaskPublishReview:    review.NewPublisher(store, reviewApp, log, cfg.GitHubAppSlug).Handle,
+		},
+		TerminalFailures: map[queue.TaskType]queue.TerminalFailureHandler{
+			queue.TaskRunReview: runner.FinalizeTaskFailure,
 		},
 	})
 	if err != nil {

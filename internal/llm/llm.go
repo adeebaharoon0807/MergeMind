@@ -9,12 +9,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 )
 
 // Request asks for one JSON object that matches Schema.
 type Request struct {
-	Model string
+	Model      string
+	RunID      int64
+	Stage      string
+	BatchIndex int
+	BatchCount int
 	// System is the stable instruction prompt. It is cached, so it must not
 	// contain anything that varies per request.
 	System string
@@ -59,6 +64,22 @@ func (e *RateLimitError) Error() string {
 	return fmt.Sprintf("llm: rate limited, retry after %s: %v", e.RetryAfter, e.Err)
 }
 func (e *RateLimitError) Unwrap() error { return e.Err }
+
+// TransientError means the provider returned a timeout or server error.
+// Unlike RateLimitError, task queues should count it against retry limits.
+type TransientError struct {
+	StatusCode int
+	RetryAfter time.Duration
+	Err        error
+}
+
+func (e *TransientError) Error() string {
+	if e.StatusCode == http.StatusRequestTimeout {
+		return fmt.Sprintf("llm: provider request timed out (HTTP %d): %v", e.StatusCode, e.Err)
+	}
+	return fmt.Sprintf("llm: provider server error (HTTP %d): %v", e.StatusCode, e.Err)
+}
+func (e *TransientError) Unwrap() error { return e.Err }
 
 // DailyQuotaError means Gemini's per-day request quota is exhausted. ResetAt
 // is when the worker should let queued work try again.

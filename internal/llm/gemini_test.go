@@ -131,12 +131,19 @@ func TestGeminiIncompleteResponses(t *testing.T) {
 
 func TestGeminiErrorClassificationDoesNotExposeKey(t *testing.T) {
 	tests := []struct {
-		name        string
-		status      int
-		wantRate    bool
-		wantInvalid bool
+		name          string
+		status        int
+		wantRate      bool
+		wantTransient bool
+		wantInvalid   bool
 	}{
 		{name: "rate limited", status: http.StatusTooManyRequests, wantRate: true},
+		{name: "request timeout", status: http.StatusRequestTimeout, wantTransient: true},
+		{name: "internal server error", status: http.StatusInternalServerError, wantTransient: true},
+		{name: "bad gateway", status: http.StatusBadGateway, wantTransient: true},
+		{name: "service unavailable", status: http.StatusServiceUnavailable, wantTransient: true},
+		{name: "gateway timeout", status: http.StatusGatewayTimeout, wantTransient: true},
+		{name: "server error upper bound", status: 599, wantTransient: true},
 		{name: "invalid request", status: http.StatusBadRequest, wantInvalid: true},
 	}
 	for _, tt := range tests {
@@ -144,7 +151,7 @@ func TestGeminiErrorClassificationDoesNotExposeKey(t *testing.T) {
 			client := serveGemini(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Retry-After", "13")
 				w.WriteHeader(tt.status)
-				_, _ = w.Write([]byte(`{"error":{"message":"private-gemini-key"}}`))
+				_, _ = w.Write([]byte(`{"error":{"message":"provider unavailable: private-gemini-key"}}`))
 			})
 			_, err := client.Complete(context.Background(), geminiRequest())
 			if err == nil {
@@ -153,6 +160,15 @@ func TestGeminiErrorClassificationDoesNotExposeKey(t *testing.T) {
 			if strings.Contains(err.Error(), "private-gemini-key") {
 				t.Fatal("provider error exposed the API key")
 			}
+			if tt.wantTransient {
+				var transient *TransientError
+				if !errors.As(err, &transient) || transient.StatusCode != tt.status {
+					t.Errorf("transient classification: got %v, want HTTP %d", err, tt.status)
+				}
+				if !strings.Contains(err.Error(), "provider unavailable") {
+					t.Errorf("useful provider message was not preserved: %v", err)
+				}
+			}
 			var rateLimit *RateLimitError
 			gotRateLimit := errors.As(err, &rateLimit)
 			if gotRateLimit != tt.wantRate {
@@ -160,6 +176,9 @@ func TestGeminiErrorClassificationDoesNotExposeKey(t *testing.T) {
 			}
 			if tt.wantRate && gotRateLimit && rateLimit.RetryAfter.Seconds() != 13 {
 				t.Errorf("got retry delay %s, want 13s", rateLimit.RetryAfter)
+			}
+			if tt.wantTransient && gotRateLimit {
+				t.Error("transient errors must not be classified as rate limits")
 			}
 			if errors.Is(err, ErrInvalidRequest) != tt.wantInvalid {
 				t.Errorf("invalid-request classification: got %v", err)

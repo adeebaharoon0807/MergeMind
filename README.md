@@ -135,7 +135,11 @@ Gemini is selected by default. Configure it in `.env` with
 `LLM_PROVIDER=gemini`, `GEMINI_API_KEY`, and `GEMINI_MODEL=gemini-3.8-flash`.
 The verification model defaults to the same model. `LLM_EFFORT` accepts
 `low`, `medium`, or `high` for Gemini. Anthropic is available only when
-explicitly selected with `LLM_PROVIDER=anthropic`.
+explicitly selected with `LLM_PROVIDER=anthropic`. Groq is available with
+`LLM_PROVIDER=groq`, `GROQ_API_KEY`, and `GROQ_MODEL`; the default Groq model
+is `openai/gpt-oss-120b`. Its verification model defaults to `GROQ_MODEL`.
+Groq uses strict JSON Schema output and accepts `low`, `medium`, or `high`
+reasoning effort. Model rates are tracked in `internal/llm/pricing.go`.
 
 Gemini requests share a per-worker limiter: at most 3 requests per minute and
 one in flight. `GEMINI_REQUESTS_PER_MINUTE` can lower that cap; the default

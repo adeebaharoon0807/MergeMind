@@ -226,6 +226,7 @@ func (c *Config) loadGitHub() []error {
 const (
 	defaultAnthropicModel = "claude-opus-5-5"
 	defaultGeminiModel    = "gemini-3.8-flash"
+	defaultGroqModel      = "openai/gpt-oss-120b"
 )
 
 var appSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}$`)
@@ -262,8 +263,13 @@ func (c *Config) loadLLM() []error {
 			}
 			*setting.target = n
 		}
+	case "groq":
+		c.LLM.APIKey = os.Getenv("GROQ_API_KEY")
+		c.LLM.BaseURL = os.Getenv("GROQ_BASE_URL")
+		c.LLM.Model = getEnv("GROQ_MODEL", defaultGroqModel)
+		c.LLM.VerifyModel = getEnv("GROQ_VERIFY_MODEL", c.LLM.Model)
 	default:
-		errs = append(errs, errors.New("LLM_PROVIDER must be gemini or anthropic"))
+		errs = append(errs, errors.New("LLM_PROVIDER must be gemini, anthropic or groq"))
 	}
 
 	switch c.LLM.Effort {
@@ -273,6 +279,9 @@ func (c *Config) loadLLM() []error {
 	}
 	if provider == "gemini" && (c.LLM.Effort == "xhigh" || c.LLM.Effort == "max") {
 		errs = append(errs, errors.New("LLM_EFFORT must be low, medium or high when LLM_PROVIDER is gemini"))
+	}
+	if provider == "groq" && (c.LLM.Effort == "xhigh" || c.LLM.Effort == "max") {
+		errs = append(errs, errors.New("LLM_EFFORT must be low, medium or high when LLM_PROVIDER is groq"))
 	}
 
 	budget, err := strconv.ParseFloat(getEnv("LLM_MONTHLY_BUDGET_USD", "100"), 64)
@@ -290,6 +299,8 @@ func (c *Config) loadLLM() []error {
 	baseURLKey := "LLM_BASE_URL"
 	if provider == "gemini" {
 		baseURLKey = "GEMINI_BASE_URL"
+	} else if provider == "groq" {
+		baseURLKey = "GROQ_BASE_URL"
 	}
 	if c.LLM.BaseURL != "" {
 		if u, err := url.Parse(c.LLM.BaseURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
@@ -375,6 +386,8 @@ func (c *Config) RequireLLM() error {
 		key := "GEMINI_API_KEY"
 		if c.LLM.Provider == "anthropic" {
 			key = "LLM_API_KEY"
+		} else if c.LLM.Provider == "groq" {
+			key = "GROQ_API_KEY"
 		}
 		return fmt.Errorf("invalid configuration: %s is required", key)
 	}

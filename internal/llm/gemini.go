@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -23,12 +24,14 @@ const (
 	maxGeminiBodyBytes = 8 << 20
 	maxGeminiRPM       = 3
 	maxGeminiRPD       = 20
+	maxGeminiRetryWait = 5 * time.Minute
 )
 
 type GeminiOptions struct {
 	RequestsPerMinute int
 	RequestsPerDay    int
 	MaxRetries        int
+	Log               *slog.Logger
 }
 
 // Gemini calls Google's GenerateContent API with structured JSON output.
@@ -39,6 +42,7 @@ type Gemini struct {
 	limiter    *geminiLimiter
 	maxRetries int
 	sleep      func(context.Context, time.Duration) error
+	log        *slog.Logger
 }
 
 // NewGemini returns a client. An empty baseURL uses Google's public API.
@@ -76,6 +80,7 @@ func NewGeminiWithOptions(apiKey, baseURL string, options GeminiOptions) *Gemini
 		limiter:    newGeminiLimiter(options.RequestsPerMinute, options.RequestsPerDay),
 		maxRetries: options.MaxRetries,
 		sleep:      sleepContext,
+		log:        options.Log,
 	}
 }
 
@@ -102,8 +107,22 @@ func (g *Gemini) Complete(ctx context.Context, req Request) (*Response, error) {
 	endpoint := g.baseURL + "/models/" + url.PathEscape(req.Model) + ":generateContent"
 
 	start := time.Now()
+	fields := []any{"model", req.Model, "stage", req.Stage}
+	if req.RunID != 0 {
+		fields = append(fields, "run_id", req.RunID)
+	}
+	if req.BatchIndex > 0 {
+		fields = append(fields, "batch_index", req.BatchIndex, "batch_count", req.BatchCount)
+	}
 	for attempt := 0; ; attempt++ {
+		waitStarted := time.Now()
+		if g.log != nil {
+			g.log.Debug("Gemini limiter wait started", fields...)
+		}
 		release, err := g.limiter.acquire(ctx)
+		if g.log != nil {
+			g.log.Debug("Gemini limiter wait completed", append(fields, "duration", time.Since(waitStarted))...)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -114,19 +133,38 @@ func (g *Gemini) Complete(ctx context.Context, req Request) (*Response, error) {
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("x-goog-api-key", g.apiKey)
+		requestStarted := time.Now()
+		if g.log != nil {
+			g.log.Info("Gemini HTTP request started", append(fields, "attempt", attempt+1)...)
+		}
 		httpResp, requestErr := g.httpClient.Do(httpReq)
 		release()
 		if requestErr != nil {
+			if g.log != nil {
+				g.log.Warn("Gemini HTTP request failed", append(fields,
+					"attempt", attempt+1, "duration", time.Since(requestStarted), "error", requestErr)...)
+			}
 			return nil, fmt.Errorf("llm: Gemini request failed: %w", requestErr)
 		}
 
 		if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
+			status := httpResp.StatusCode
+			requestID := geminiRequestID(httpResp)
 			errorBody, readErr := io.ReadAll(io.LimitReader(httpResp.Body, maxGeminiBodyBytes))
 			_ = httpResp.Body.Close()
 			if readErr != nil {
 				return nil, fmt.Errorf("llm: read Gemini error response (%s): %w", httpResp.Status, readErr)
 			}
-			apiErr := classifyGemini(httpResp, errorBody, time.Now())
+			apiErr := classifyGemini(httpResp, errorBody, time.Now(), g.apiKey)
+			var transient *TransientError
+			if errors.As(apiErr, &transient) {
+				transient.RetryAfter = min(transient.RetryAfter, maxGeminiRetryWait)
+			}
+			if g.log != nil {
+				g.log.Warn("Gemini HTTP response failed", append(fields,
+					"attempt", attempt+1, "http_status", status, "request_id", requestID,
+					"duration", time.Since(requestStarted), "error", apiErr)...)
+			}
 			var dailyQuota *DailyQuotaError
 			if errors.As(apiErr, &dailyQuota) {
 				g.limiter.blockDaily(dailyQuota.ResetAt)
@@ -138,6 +176,7 @@ func (g *Gemini) Complete(ctx context.Context, req Request) (*Response, error) {
 				if rateLimit.RetryAfter <= 0 {
 					rateLimit.RetryAfter = exponentialBackoff(attempt)
 				}
+				rateLimit.RetryAfter = min(rateLimit.RetryAfter, maxGeminiRetryWait)
 				g.limiter.blockFor(rateLimit.RetryAfter)
 				if attempt < g.maxRetries {
 					continue
@@ -146,6 +185,11 @@ func (g *Gemini) Complete(ctx context.Context, req Request) (*Response, error) {
 			return nil, apiErr
 		}
 
+		if g.log != nil {
+			g.log.Info("Gemini HTTP response received", append(fields,
+				"attempt", attempt+1, "http_status", httpResp.StatusCode,
+				"request_id", geminiRequestID(httpResp), "duration", time.Since(requestStarted))...)
+		}
 		var apiResp geminiGenerateResponse
 		if err := json.NewDecoder(io.LimitReader(httpResp.Body, maxGeminiBodyBytes)).Decode(&apiResp); err != nil {
 			_ = httpResp.Body.Close()
@@ -173,10 +217,7 @@ func (g *Gemini) Complete(ctx context.Context, req Request) (*Response, error) {
 			Usage:     usage,
 			CostMicro: price.CostMicro(usage),
 			Latency:   time.Since(start),
-			RequestID: httpResp.Header.Get("x-goog-request-id"),
-		}
-		if resp.RequestID == "" {
-			resp.RequestID = httpResp.Header.Get("x-request-id")
+			RequestID: geminiRequestID(httpResp),
 		}
 		if resp.RequestID == "" {
 			resp.RequestID = apiResp.ResponseID
@@ -214,6 +255,13 @@ func (g *Gemini) Complete(ctx context.Context, req Request) (*Response, error) {
 
 		return resp, nil
 	}
+}
+
+func geminiRequestID(resp *http.Response) string {
+	if id := resp.Header.Get("x-goog-request-id"); id != "" {
+		return id
+	}
+	return resp.Header.Get("x-request-id")
 }
 
 type geminiGenerateRequest struct {
@@ -297,10 +345,18 @@ func geminiUsage(metadata geminiUsageMetadata) (Usage, error) {
 	}, nil
 }
 
-func classifyGemini(resp *http.Response, body []byte, now time.Time) error {
-	statusErr := fmt.Errorf("Gemini API returned %s", resp.Status)
+func classifyGemini(resp *http.Response, body []byte, now time.Time, apiKey string) error {
 	var apiErr geminiAPIError
 	_ = json.Unmarshal(body, &apiErr)
+	providerMessage := strings.TrimSpace(apiErr.Error.Message)
+	if apiKey != "" {
+		providerMessage = strings.ReplaceAll(providerMessage, apiKey, "[redacted]")
+	}
+	message := "Gemini API returned " + resp.Status
+	if providerMessage != "" {
+		message += ": " + providerMessage
+	}
+	statusErr := errors.New(message)
 
 	if resp.StatusCode == http.StatusTooManyRequests && isDailyQuotaError(apiErr) {
 		resetAt, err := nextGeminiDailyReset(now)
@@ -317,10 +373,14 @@ func classifyGemini(resp *http.Response, body []byte, now time.Time) error {
 	switch resp.StatusCode {
 	case http.StatusBadRequest, http.StatusNotFound, http.StatusRequestEntityTooLarge:
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, statusErr)
+	case http.StatusRequestTimeout:
+		return &TransientError{StatusCode: resp.StatusCode, RetryAfter: retryAfter, Err: statusErr}
 	}
-	if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests ||
-		resp.StatusCode >= http.StatusInternalServerError {
+	if resp.StatusCode == http.StatusTooManyRequests {
 		return &RateLimitError{RetryAfter: retryAfter, Err: statusErr}
+	}
+	if resp.StatusCode >= http.StatusInternalServerError && resp.StatusCode <= 599 {
+		return &TransientError{StatusCode: resp.StatusCode, RetryAfter: retryAfter, Err: statusErr}
 	}
 
 	return fmt.Errorf("llm: %w", statusErr)
@@ -482,7 +542,11 @@ func geminiRetryAfter(resp *http.Response, apiErr geminiAPIError, now time.Time)
 	var delay time.Duration
 	if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
 		if seconds, err := strconv.ParseFloat(raw, 64); err == nil && seconds > 0 {
-			delay = time.Duration(seconds * float64(time.Second))
+			if seconds >= maxGeminiRetryWait.Seconds() {
+				delay = maxGeminiRetryWait
+			} else {
+				delay = time.Duration(seconds * float64(time.Second))
+			}
 		} else if at, err := http.ParseTime(raw); err == nil && at.After(now) {
 			delay = at.Sub(now)
 		}
@@ -496,7 +560,7 @@ func geminiRetryAfter(resp *http.Response, apiErr geminiAPIError, now time.Time)
 		}
 	}
 
-	return delay
+	return min(delay, maxGeminiRetryWait)
 }
 
 func exponentialBackoff(retry int) time.Duration {

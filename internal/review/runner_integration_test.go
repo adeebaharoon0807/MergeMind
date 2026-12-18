@@ -439,6 +439,47 @@ func TestInvalidRequestFailsTheRun(t *testing.T) {
 	}
 }
 
+func TestFinalizeTaskFailureSettlesRunIdempotently(t *testing.T) {
+	e := newRunEnv(t)
+	mustDo(t, e.store.StartRun(t.Context(), e.run.ID, runLease))
+	ok, err := e.store.ReserveBudget(t.Context(), e.tenant.ID, e.run.ID, 500, e.limit)
+	mustDo(t, err)
+	if !ok {
+		t.Fatal("budget reservation refused")
+	}
+
+	payload, err := json.Marshal(queue.RunReviewPayload{RunID: e.run.ID})
+	mustDo(t, err)
+	runner := e.runner()
+	mustDo(t, runner.FinalizeTaskFailure(t.Context(), payload, "review task expired"))
+	mustDo(t, runner.FinalizeTaskFailure(t.Context(), payload, "review task expired"))
+
+	run := e.reload(t)
+	if run.Status != models.RunFailed || run.StatusReason != "review task expired" || run.ReservedMicroUSD != 0 {
+		t.Errorf("unexpected terminal run %+v", run)
+	}
+	if p := e.usage(t); p.ReservedMicroUSD != 0 || p.SpentMicroUSD != 0 || p.RunCount != 1 {
+		t.Errorf("terminal settlement was not idempotent: %+v", p)
+	}
+	if n := e.count(t, &models.OutboxMessage{}, "task_type = ?", string(queue.TaskPublishReview)); n != 1 {
+		t.Errorf("want one check-closing task, got %d", n)
+	}
+}
+
+func TestFinalizeTaskFailureLeavesLaterRunStateAlone(t *testing.T) {
+	e := newRunEnv(t)
+	mustDo(t, e.store.StartRun(t.Context(), e.run.ID, runLease))
+	mustDo(t, e.store.TransitionRun(t.Context(), e.run.ID, models.RunRunning, models.RunPublishing, ""))
+
+	payload, err := json.Marshal(queue.RunReviewPayload{RunID: e.run.ID})
+	mustDo(t, err)
+	mustDo(t, e.runner().FinalizeTaskFailure(t.Context(), payload, "task expired"))
+
+	if run := e.reload(t); run.Status != models.RunPublishing {
+		t.Errorf("later valid state was changed to %s", run.Status)
+	}
+}
+
 func TestClosedPullRequestSkips(t *testing.T) {
 	e := newRunEnv(t)
 	e.gh.set(func(f *fakeRepo) { f.state = "closed" })

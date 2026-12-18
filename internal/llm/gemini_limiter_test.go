@@ -96,25 +96,19 @@ func TestGeminiDailyRequestLimitReturnsResetTime(t *testing.T) {
 	}
 }
 
-func TestGeminiRetries503WithBoundedJitteredBackoff(t *testing.T) {
+func TestGeminiReturns503ForAsynqRetry(t *testing.T) {
 	var calls atomic.Int32
 	client := serveGemini(t, func(w http.ResponseWriter, _ *http.Request) {
-		if calls.Add(1) < 3 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(geminiResponse("STOP", `{"ok":true}`)))
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
 	})
 	setFakeClock(client)
 	client.maxRetries = 2
 
-	resp, err := client.Complete(context.Background(), geminiRequest())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if calls.Load() != 3 || string(resp.JSON) != `{"ok":true}` {
-		t.Errorf("calls=%d response=%s", calls.Load(), resp.JSON)
+	_, err := client.Complete(context.Background(), geminiRequest())
+	var transient *TransientError
+	if !errors.As(err, &transient) || transient.StatusCode != http.StatusServiceUnavailable || calls.Load() != 1 {
+		t.Errorf("err=%v calls=%d, want one 503 attempt returned for queue retry", err, calls.Load())
 	}
 }
 
@@ -150,9 +144,9 @@ func TestGeminiStopsAfterConfiguredRetries(t *testing.T) {
 	client.maxRetries = 1
 
 	_, err := client.Complete(context.Background(), geminiRequest())
-	var rateLimit *RateLimitError
-	if !errors.As(err, &rateLimit) || calls.Load() != 2 || rateLimit.RetryAfter <= 0 {
-		t.Errorf("err=%v calls=%d, want bounded retries and delayed queue retry", err, calls.Load())
+	var transient *TransientError
+	if !errors.As(err, &transient) || transient.StatusCode != http.StatusServiceUnavailable || calls.Load() != 1 {
+		t.Errorf("err=%v calls=%d, want a transient 503 after one HTTP attempt", err, calls.Load())
 	}
 }
 
@@ -161,7 +155,7 @@ func TestGeminiHonorsRetryAfter(t *testing.T) {
 	client := serveGemini(t, func(w http.ResponseWriter, _ *http.Request) {
 		if calls.Add(1) == 1 {
 			w.Header().Set("Retry-After", "12")
-			w.WriteHeader(http.StatusServiceUnavailable)
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -183,6 +177,14 @@ func TestGeminiHonorsRetryAfter(t *testing.T) {
 	}
 	if calls.Load() != 2 || current.Sub(start) < 12*time.Second {
 		t.Errorf("calls=%d did not wait for Retry-After", calls.Load())
+	}
+}
+
+func TestGeminiCapsRetryAfter(t *testing.T) {
+	resp := &http.Response{Status: "429 Too Many Requests", StatusCode: http.StatusTooManyRequests, Header: make(http.Header)}
+	resp.Header.Set("Retry-After", "3600")
+	if got := geminiRetryAfter(resp, geminiAPIError{}, time.Now()); got != maxGeminiRetryWait {
+		t.Errorf("got retry delay %s, want cap %s", got, maxGeminiRetryWait)
 	}
 }
 
