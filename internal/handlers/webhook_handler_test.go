@@ -17,9 +17,14 @@ const testSecret = "test-secret"
 
 func newWebhookRouter(t *testing.T, store *repository.Store, secret string) *gin.Engine {
 	t.Helper()
+	return newWebhookRouterWithLogger(t, store, secret, slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)))
+}
+
+func newWebhookRouterWithLogger(t *testing.T, store *repository.Store, secret string, logger *slog.Logger) *gin.Engine {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	router, err := NewRouter(RouterConfig{
-		Log:           slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)),
+		Log:           logger,
 		Store:         store,
 		WebhookSecret: secret,
 	})

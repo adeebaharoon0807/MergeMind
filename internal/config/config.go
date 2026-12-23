@@ -91,6 +91,8 @@ type LLMConfig struct {
 	GeminiRequestsPerMinute int
 	GeminiRequestsPerDay    int
 	GeminiMaxRetries        int
+	GroqRequestTokenBudget  int
+	GroqTPMBudget           int
 	// MonthlyBudgetMicroUSD is the default spending limit for each tenant.
 	MonthlyBudgetMicroUSD int64
 	// MaxDiffTokens caps how much of a pull request one run reviews.
@@ -224,9 +226,11 @@ func (c *Config) loadGitHub() []error {
 }
 
 const (
-	defaultAnthropicModel = "claude-opus-5-5"
-	defaultGeminiModel    = "gemini-3.8-flash"
-	defaultGroqModel      = "openai/gpt-oss-120b"
+	defaultAnthropicModel         = "claude-opus-5-5"
+	defaultGeminiModel            = "gemini-3.8-flash"
+	defaultGroqModel              = "openai/gpt-oss-120b"
+	defaultGroqRequestTokenBudget = 7000
+	defaultGroqTPMBudget          = 7000
 )
 
 var appSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}$`)
@@ -268,6 +272,19 @@ func (c *Config) loadLLM() []error {
 		c.LLM.BaseURL = os.Getenv("GROQ_BASE_URL")
 		c.LLM.Model = getEnv("GROQ_MODEL", defaultGroqModel)
 		c.LLM.VerifyModel = getEnv("GROQ_VERIFY_MODEL", c.LLM.Model)
+		n, err := strconv.Atoi(getEnv("GROQ_REQUEST_TOKEN_BUDGET", strconv.Itoa(defaultGroqRequestTokenBudget)))
+		if err != nil || n < 3000 || n >= 8000 {
+			errs = append(errs, errors.New("GROQ_REQUEST_TOKEN_BUDGET must be between 3000 and 7999"))
+		}
+		c.LLM.GroqRequestTokenBudget = n
+		tpm, err := strconv.Atoi(getEnv("GROQ_TPM_BUDGET", strconv.Itoa(defaultGroqTPMBudget)))
+		if err != nil || tpm < 1000 || tpm >= 8000 {
+			errs = append(errs, errors.New("GROQ_TPM_BUDGET must be between 1000 and 7999"))
+		}
+		if n > tpm {
+			errs = append(errs, errors.New("GROQ_REQUEST_TOKEN_BUDGET must not exceed GROQ_TPM_BUDGET"))
+		}
+		c.LLM.GroqTPMBudget = tpm
 	default:
 		errs = append(errs, errors.New("LLM_PROVIDER must be gemini, anthropic or groq"))
 	}

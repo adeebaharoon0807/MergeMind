@@ -53,6 +53,8 @@ func setValid(t *testing.T) {
 		"GROQ_BASE_URL":              "",
 		"GROQ_MODEL":                 "",
 		"GROQ_VERIFY_MODEL":          "",
+		"GROQ_REQUEST_TOKEN_BUDGET":  "",
+		"GROQ_TPM_BUDGET":            "",
 		"LLM_MONTHLY_BUDGET_USD":     "",
 		"REVIEW_MAX_DIFF_TOKENS":     "",
 
@@ -303,7 +305,9 @@ func TestGroqLLMConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.LLM.Provider != "groq" || cfg.LLM.APIKey != "groq-test-key" ||
-		cfg.LLM.Model != "openai/gpt-oss-120b" || cfg.LLM.VerifyModel != cfg.LLM.Model {
+		cfg.LLM.Model != "openai/gpt-oss-120b" || cfg.LLM.VerifyModel != cfg.LLM.Model ||
+		cfg.LLM.GroqRequestTokenBudget != defaultGroqRequestTokenBudget ||
+		cfg.LLM.GroqTPMBudget != defaultGroqTPMBudget {
 		t.Errorf("unexpected Groq config %+v", cfg.LLM)
 	}
 	if err := cfg.RequireLLM(); err != nil {
@@ -320,6 +324,17 @@ func TestGroqLLMConfiguration(t *testing.T) {
 		t.Errorf("got %v, want an invalid Groq effort error", err)
 	}
 	t.Setenv("LLM_EFFORT", "high")
+
+	t.Setenv("GROQ_REQUEST_TOKEN_BUDGET", "8000")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GROQ_REQUEST_TOKEN_BUDGET") {
+		t.Errorf("got %v, want an invalid Groq request budget error", err)
+	}
+	t.Setenv("GROQ_REQUEST_TOKEN_BUDGET", "")
+	t.Setenv("GROQ_TPM_BUDGET", "8000")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GROQ_TPM_BUDGET") {
+		t.Errorf("got %v, want an invalid Groq TPM budget error", err)
+	}
+	t.Setenv("GROQ_TPM_BUDGET", "")
 
 	t.Setenv("GROQ_API_KEY", "")
 	cfg, err = Load()

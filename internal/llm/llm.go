@@ -95,8 +95,9 @@ func (e *DailyQuotaError) Error() string {
 // a refusal, or output cut off at the token limit. The response is still
 // returned so its cost can be recorded.
 type IncompleteError struct {
-	Response *Response
-	Reason   string
+	Response      *Response
+	Reason        string
+	InvalidOutput bool
 }
 
 func (e *IncompleteError) Error() string { return "llm: incomplete response: " + e.Reason }
@@ -104,3 +105,7 @@ func (e *IncompleteError) Error() string { return "llm: incomplete response: " +
 // ErrInvalidRequest means the provider rejected the request itself; sending
 // it again cannot succeed.
 var ErrInvalidRequest = errors.New("llm: invalid request")
+
+// ErrInvalidResponse means the provider returned output that does not match
+// the structured response contract.
+var ErrInvalidResponse = errors.New("llm: invalid structured response")

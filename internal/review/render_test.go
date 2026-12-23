@@ -82,6 +82,15 @@ func TestPublishedCheck(t *testing.T) {
 	if res := PublishedCheck(models.ReviewRun{}, nil, ParseSettings(nil)); res.Conclusion != "success" {
 		t.Errorf("a clean run must succeed, got %+v", res)
 	}
+
+	partial := PublishedCheck(models.ReviewRun{
+		StatusReason: partialReviewStatusReason,
+		Summary:      "One batch failed; the other batch was reviewed.",
+	}, nil, ParseSettings(nil))
+	if partial.Conclusion != "failure" || partial.Title != "Partial review" ||
+		!strings.Contains(partial.Summary, "One batch failed") {
+		t.Errorf("an incomplete review must fail visibly while preserving its summary: %+v", partial)
+	}
 }
 
 func orNull(s string) string {
@@ -105,6 +114,15 @@ func TestFinishedCheck(t *testing.T) {
 	}
 	if res := FinishedCheck(models.ReviewRun{Status: models.RunSkipped, StatusReason: "no reviewable changes"}); res.Summary != "No reviewable changes." {
 		t.Errorf("unexpected summary %q", res.Summary)
+	}
+	partial := FinishedCheck(models.ReviewRun{
+		Status:       models.RunFailed,
+		StatusReason: partialReviewStatusReason,
+		Summary:      "Successful batches were kept.",
+	})
+	if partial.Conclusion != "failure" || partial.Title != "Partial review" ||
+		!strings.Contains(partial.Summary, "Successful batches were kept") {
+		t.Errorf("a redelivered partial run must stay visibly failed: %+v", partial)
 	}
 }
 

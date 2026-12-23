@@ -14,8 +14,11 @@ import (
 )
 
 const (
-	groqAPIURL       = "https://api.groq.com/openai/v1"
-	maxGroqBodyBytes = 8 << 20
+	groqAPIURL           = "https://api.groq.com/openai/v1"
+	maxGroqBodyBytes     = 8 << 20
+	maxGroqRetries       = 2
+	maxGroqRetryWait     = 2 * time.Minute
+	defaultGroqTPMBudget = 7000
 )
 
 // Groq calls Groq's OpenAI-compatible Chat Completions API.
@@ -23,18 +26,39 @@ type Groq struct {
 	apiKey     string
 	baseURL    string
 	httpClient *http.Client
+	requests   chan struct{}
+	tokenLimit *groqTokenLimiter
+	maxRetries int
+	sleep      func(context.Context, time.Duration) error
+	backoff    func(int) time.Duration
 }
 
 // NewGroq returns a client. An empty baseURL uses Groq's public API.
 func NewGroq(apiKey, baseURL string) *Groq {
+	return NewGroqWithTPMBudget(apiKey, baseURL, defaultGroqTPMBudget)
+}
+
+// NewGroqWithTPMBudget returns a client with a shared per-minute token budget.
+func NewGroqWithTPMBudget(apiKey, baseURL string, tokensPerMinute int) *Groq {
 	if baseURL == "" {
 		baseURL = groqAPIURL
+	}
+	if tokensPerMinute <= 0 {
+		tokensPerMinute = defaultGroqTPMBudget
+	}
+	if tokensPerMinute >= 8000 {
+		tokensPerMinute = 7999
 	}
 
 	return &Groq{
 		apiKey:     apiKey,
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		httpClient: &http.Client{Timeout: requestTimeout},
+		requests:   make(chan struct{}, 1),
+		tokenLimit: newGroqTokenLimiter(tokensPerMinute),
+		maxRetries: maxGroqRetries,
+		sleep:      sleepContext,
+		backoff:    exponentialBackoff,
 	}
 }
 
@@ -44,51 +68,59 @@ func (g *Groq) Complete(ctx context.Context, req Request) (*Response, error) {
 		return nil, err
 	}
 
-	body, err := json.Marshal(groqCompletionRequest{
-		Model: req.Model,
-		Messages: []groqMessage{
-			{Role: "system", Content: req.System},
-			{Role: "user", Content: req.User},
-		},
-		MaxCompletionTokens: req.MaxTokens,
-		ReasoningEffort:     req.Effort,
-		ResponseFormat: groqResponseFormat{
-			Type: "json_schema",
-			JSONSchema: groqJSONSchema{
-				Name:   "mergemind_review",
-				Strict: true,
-				Schema: req.Schema,
-			},
-		},
-	})
+	body, err := groqRequestBody(req, false)
 	if err != nil {
 		return nil, fmt.Errorf("llm: encode Groq request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, g.baseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("llm: create Groq request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+g.apiKey)
-
 	start := time.Now()
-	httpResp, err := g.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("llm: Groq request failed: %w", err)
-	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
-		errorBody, err := io.ReadAll(io.LimitReader(httpResp.Body, maxGroqBodyBytes))
+	var httpResp *http.Response
+	var responseBody []byte
+	var reservationID uint64
+	jsonObjectFallback := false
+	validationRetryAttempt := 0
+	retryAttempt := 0
+	for {
+		httpResp, responseBody, reservationID, err = g.request(ctx, body, estimateGroqRequestTokens(req, jsonObjectFallback))
 		if err != nil {
-			return nil, fmt.Errorf("llm: read Groq error response (%s): %w", httpResp.Status, err)
+			return nil, err
 		}
-		return nil, classifyGroq(httpResp, errorBody, g.apiKey)
+		if httpResp.StatusCode >= http.StatusOK && httpResp.StatusCode < http.StatusMultipleChoices {
+			break
+		}
+
+		apiErr := classifyGroq(httpResp, responseBody, g.apiKey)
+		var validationErr *GroqJSONValidationError
+		if !jsonObjectFallback && errors.As(apiErr, &validationErr) {
+			jsonObjectFallback = true
+			body, err = groqRequestBody(req, true)
+			if err != nil {
+				return nil, fmt.Errorf("llm: encode Groq JSON-mode fallback: %w", err)
+			}
+			continue
+		}
+		if jsonObjectFallback && errors.As(apiErr, &validationErr) && validationRetryAttempt < g.maxRetries {
+			delay := g.backoff(validationRetryAttempt)
+			if err := g.sleep(ctx, delay); err != nil {
+				return nil, err
+			}
+			validationRetryAttempt++
+			continue
+		}
+		if retryAttempt < g.maxRetries && groqRetryable(apiErr) {
+			delay := groqRetryDelay(apiErr, g.backoff(retryAttempt))
+			if err := g.sleep(ctx, delay); err != nil {
+				return nil, err
+			}
+			retryAttempt++
+			continue
+		}
+		setGroqRetryAfter(apiErr, groqRetryDelay(apiErr, g.backoff(retryAttempt)))
+		return nil, apiErr
 	}
 
 	var apiResp groqCompletionResponse
-	if err := json.NewDecoder(io.LimitReader(httpResp.Body, maxGroqBodyBytes)).Decode(&apiResp); err != nil {
+	if err := json.Unmarshal(responseBody, &apiResp); err != nil {
 		return nil, fmt.Errorf("llm: decode Groq response: %w", err)
 	}
 	if apiResp.Usage == nil {
@@ -99,6 +131,7 @@ func (g *Groq) Complete(ctx context.Context, req Request) (*Response, error) {
 		cachedTokens < 0 || cachedTokens > apiResp.Usage.PromptTokens {
 		return nil, errors.New("llm: Groq response contained invalid usage metadata")
 	}
+	g.tokenLimit.update(reservationID, int(apiResp.Usage.PromptTokens+apiResp.Usage.CompletionTokens))
 
 	model := apiResp.Model
 	if model == "" {
@@ -140,11 +173,125 @@ func (g *Groq) Complete(ctx context.Context, req Request) (*Response, error) {
 		return nil, &IncompleteError{Response: resp, Reason: "generation stopped: " + reason}
 	}
 	if choice.Message.Content == nil || !json.Valid([]byte(*choice.Message.Content)) {
-		return nil, &IncompleteError{Response: resp, Reason: "output is not valid JSON"}
+		return nil, &IncompleteError{Response: resp, Reason: "output is not valid JSON", InvalidOutput: true}
 	}
 	resp.JSON = json.RawMessage(*choice.Message.Content)
 
 	return resp, nil
+}
+
+func groqRequestBody(req Request, jsonObjectMode bool) ([]byte, error) {
+	system := req.System
+	responseFormat := groqResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &groqJSONSchema{
+			Name:   "mergemind_review",
+			Strict: true,
+			Schema: req.Schema,
+		},
+	}
+	if jsonObjectMode {
+		system += "\n\nReturn only one JSON object matching this schema:\n" + string(req.Schema)
+		responseFormat = groqResponseFormat{Type: "json_object"}
+	}
+	return json.Marshal(groqCompletionRequest{
+		Model: req.Model,
+		Messages: []groqMessage{
+			{Role: "system", Content: system},
+			{Role: "user", Content: req.User},
+		},
+		MaxCompletionTokens: req.MaxTokens,
+		ReasoningEffort:     req.Effort,
+		ResponseFormat:      responseFormat,
+	})
+}
+
+func estimateGroqRequestTokens(req Request, jsonObjectMode bool) int {
+	system := req.System
+	schemaTokens := len(req.Schema)/2 + 1
+	if jsonObjectMode {
+		system += "\n\nReturn only one JSON object matching this schema:\n" + string(req.Schema)
+		schemaTokens = 0
+	}
+	base := len(system)/2 + 1 + len(req.User)/2 + 1 + schemaTokens
+	estimated := base + base/5 + 128 + int(req.MaxTokens)
+	if estimated < 1 {
+		return 1
+	}
+	return estimated
+}
+
+func (g *Groq) request(ctx context.Context, body []byte, tokens int) (*http.Response, []byte, uint64, error) {
+	reservationID, err := g.tokenLimit.reserve(ctx, tokens)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	select {
+	case g.requests <- struct{}{}:
+	case <-ctx.Done():
+		g.tokenLimit.cancel(reservationID)
+		return nil, nil, 0, ctx.Err()
+	}
+	defer func() { <-g.requests }()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, g.baseURL+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		g.tokenLimit.cancel(reservationID)
+		return nil, nil, 0, fmt.Errorf("llm: create Groq request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+g.apiKey)
+	g.tokenLimit.markSent(reservationID)
+
+	httpResp, err := g.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, nil, reservationID, fmt.Errorf("llm: Groq request failed: %w", err)
+	}
+	defer httpResp.Body.Close()
+	g.tokenLimit.observe(httpResp.Header)
+	responseBody, err := io.ReadAll(io.LimitReader(httpResp.Body, maxGroqBodyBytes))
+	if err != nil {
+		return nil, nil, reservationID, fmt.Errorf("llm: read Groq response (%s): %w", httpResp.Status, err)
+	}
+	return httpResp, responseBody, reservationID, nil
+}
+
+func groqRetryable(err error) bool {
+	var rateLimit *RateLimitError
+	if errors.As(err, &rateLimit) {
+		return true
+	}
+	var transient *TransientError
+	return errors.As(err, &transient)
+}
+
+func groqRetryDelay(err error, fallback time.Duration) time.Duration {
+	var rateLimit *RateLimitError
+	if errors.As(err, &rateLimit) && rateLimit.RetryAfter > 0 {
+		return min(rateLimit.RetryAfter, maxGroqRetryWait)
+	}
+	var transient *TransientError
+	if errors.As(err, &transient) && transient.RetryAfter > 0 {
+		return min(transient.RetryAfter, maxGroqRetryWait)
+	}
+	if fallback <= 0 {
+		fallback = time.Second
+	}
+	return min(fallback, maxGroqRetryWait)
+}
+
+func setGroqRetryAfter(err error, delay time.Duration) {
+	if delay <= 0 {
+		return
+	}
+	var rateLimit *RateLimitError
+	if errors.As(err, &rateLimit) && rateLimit.RetryAfter <= 0 {
+		rateLimit.RetryAfter = delay
+	}
+	var transient *TransientError
+	if errors.As(err, &transient) && transient.RetryAfter <= 0 {
+		transient.RetryAfter = delay
+	}
 }
 
 type groqCompletionRequest struct {
@@ -161,8 +308,8 @@ type groqMessage struct {
 }
 
 type groqResponseFormat struct {
-	Type       string         `json:"type"`
-	JSONSchema groqJSONSchema `json:"json_schema"`
+	Type       string          `json:"type"`
+	JSONSchema *groqJSONSchema `json:"json_schema,omitempty"`
 }
 
 type groqJSONSchema struct {
@@ -199,10 +346,27 @@ type groqPromptTokensDetails struct {
 }
 
 type groqAPIError struct {
-	Error struct {
-		Message string `json:"message"`
+	FailedGeneration string `json:"failed_generation"`
+	Error            struct {
+		Message          string `json:"message"`
+		FailedGeneration string `json:"failed_generation"`
 	} `json:"error"`
 }
+
+// GroqJSONValidationError reports validation diagnostics without exposing the
+// generated text, which may contain sensitive repository content.
+type GroqJSONValidationError struct {
+	Err                       error
+	FailedGenerationBytes     int
+	FailedGenerationValidJSON bool
+}
+
+func (e *GroqJSONValidationError) Error() string {
+	return fmt.Sprintf("%v (failed_generation omitted: %d bytes; valid JSON: %t)",
+		e.Err, e.FailedGenerationBytes, e.FailedGenerationValidJSON)
+}
+
+func (e *GroqJSONValidationError) Unwrap() error { return e.Err }
 
 func classifyGroq(resp *http.Response, body []byte, apiKey string) error {
 	var apiErr groqAPIError
@@ -218,14 +382,24 @@ func classifyGroq(resp *http.Response, body []byte, apiKey string) error {
 	statusErr := errors.New(message)
 
 	switch resp.StatusCode {
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusRequestEntityTooLarge:
+	case http.StatusBadRequest:
+		invalid := fmt.Errorf("%w: %v", ErrInvalidRequest, statusErr)
+		generation := apiErr.FailedGeneration
+		if generation == "" {
+			generation = apiErr.Error.FailedGeneration
+		}
+		if generation != "" || strings.Contains(strings.ToLower(providerMessage), "validate json") {
+			return &GroqJSONValidationError{
+				Err:                       fmt.Errorf("%w: Groq API returned %s: JSON validation failed", ErrInvalidRequest, resp.Status),
+				FailedGenerationBytes:     len(generation),
+				FailedGenerationValidJSON: json.Valid([]byte(generation)),
+			}
+		}
+		return invalid
+	case http.StatusNotFound, http.StatusRequestEntityTooLarge:
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, statusErr)
 	case http.StatusTooManyRequests:
-		retryAfter := groqRetryAfter(resp)
-		if retryAfter <= 0 {
-			retryAfter = defaultRetryAfter
-		}
-		return &RateLimitError{RetryAfter: retryAfter, Err: statusErr}
+		return &RateLimitError{RetryAfter: groqRetryAfter(resp), Err: statusErr}
 	case http.StatusRequestTimeout:
 		return &TransientError{StatusCode: resp.StatusCode, RetryAfter: groqRetryAfter(resp), Err: statusErr}
 	}

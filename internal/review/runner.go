@@ -166,10 +166,21 @@ func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *
 	if err := r.loadContent(ctx, gh, repo, rc.Run.HeadSHA, selected, log); err != nil {
 		return err
 	}
-	batches, over := BuildBatches(selected, r.cfg.MaxDiffTokens)
+	info := PRInfo{
+		RunID: rc.Run.ID, Repo: repo, Number: rc.PullRequest.Number, Title: detail.Title, Body: detail.Body,
+		Author: detail.User.Login, BaseRef: detail.Base.Ref,
+	}
+	batches, over, err := r.engine.BuildBatches(selected, r.cfg.MaxDiffTokens, info, settings)
+	if err != nil {
+		return queue.Permanent(err)
+	}
 	skipped = append(skipped, over...)
+	if len(batches) == 0 {
+		log.Warn("no review files fit the request budget", "run_id", rc.Run.ID, "skipped_files", skipped)
+		return r.finish(ctx, rc.Run.ID, models.RunSkipped, "no changes fit within the configured review request-token budget")
+	}
 
-	estimate, err := r.engine.EstimateMicro(batches)
+	estimate, err := r.engine.EstimateMicroForReview(batches, info, settings)
 	if err != nil {
 		return queue.Permanent(err)
 	}
@@ -186,10 +197,6 @@ func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *
 		return err
 	}
 
-	info := PRInfo{
-		RunID: rc.Run.ID, Repo: repo, Number: rc.PullRequest.Number, Title: detail.Title, Body: detail.Body,
-		Author: detail.User.Login, BaseRef: detail.Base.Ref,
-	}
 	log.Info("review started", "mode", mode, "files", len(selected), "batches", len(batches),
 		"skipped_files", len(skipped), "reserved_micro_usd", estimate)
 
@@ -200,9 +207,14 @@ func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *
 	if configNote != "" {
 		result.Notes = append(result.Notes, configNote)
 	}
+	result.Partial = result.Partial || requiresPartialStatus(skipped)
 
 	err = r.store.Transaction(ctx, func(tx *repository.Store) error {
-		err := tx.TransitionRun(ctx, rc.Run.ID, models.RunRunning, models.RunPublishing, "")
+		reason := ""
+		if result.Partial {
+			reason = partialReviewStatusReason
+		}
+		err := tx.TransitionRun(ctx, rc.Run.ID, models.RunRunning, models.RunPublishing, reason)
 		if errors.Is(err, repository.ErrConflict) {
 			return errSuperseded
 		}
@@ -237,6 +249,18 @@ func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *
 		"rejected", counts[models.FindingRejected], "suppressed", counts[models.FindingSuppressed])
 
 	return nil
+}
+
+func requiresPartialStatus(skipped []Skipped) bool {
+	for _, file := range skipped {
+		switch file.Reason {
+		case "ignored by path rules", "no text diff":
+			continue
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // changedFiles returns only the commits since the last review when that is
@@ -505,6 +529,7 @@ func asRetryAfter(err error) error {
 func permanent(err error) bool {
 	var apiErr *github.APIError
 	return errors.Is(err, llm.ErrInvalidRequest) ||
+		errors.Is(err, llm.ErrInvalidResponse) ||
 		errors.Is(err, errNoApp) ||
 		errors.Is(err, github.ErrNotFound) ||
 		errors.Is(err, github.ErrUnprocessable) ||
@@ -516,6 +541,8 @@ func failureReason(err error) string {
 	switch {
 	case errors.Is(err, llm.ErrInvalidRequest):
 		return "the AI model rejected the review request"
+	case errors.Is(err, llm.ErrInvalidResponse):
+		return "the AI model returned a response that did not match the required review format"
 	case errors.Is(err, errNoApp):
 		return errNoApp.Error()
 	case errors.Is(err, github.ErrNotFound):

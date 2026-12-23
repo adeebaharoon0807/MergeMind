@@ -63,7 +63,6 @@ func TestReadyFailsWithoutLeakingDetails(t *testing.T) {
 	}
 }
 
-
 func TestPanicReturnsJSONAndIsLogged(t *testing.T) {
 	var logs bytes.Buffer
 	router := newTestRouter(t, &logs, nil)
@@ -92,6 +91,47 @@ func TestAccessLogHasRequestIDAndNoQuery(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "secret") {
 		t.Errorf("query string was logged: %s", &logs)
+	}
+}
+
+func TestWebhookRouteAndNoRouteDiagnostics(t *testing.T) {
+	var logs bytes.Buffer
+	router, err := NewRouter(RouterConfig{
+		Log:            slog.New(slog.NewJSONHandler(&logs, nil)),
+		WebhookSecret:  "test-secret",
+		TrustedProxies: []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	webhookReq := httptest.NewRequest(http.MethodPost, "/webhooks/github", strings.NewReader("{}"))
+	webhookReq.Header.Set("X-GitHub-Event", "pull_request")
+	webhookRec := httptest.NewRecorder()
+	router.ServeHTTP(webhookRec, webhookReq)
+	if webhookRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("registered webhook route: got %d, want 503 without a store", webhookRec.Code)
+	}
+	if !strings.Contains(logs.String(), "GitHub webhook handler started") {
+		t.Fatalf("webhook handler entry was not logged: %s", logs.String())
+	}
+
+	missingReq := httptest.NewRequest(http.MethodPost, "/webhooks/missing", strings.NewReader("{}"))
+	missingReq.Header.Set("X-GitHub-Event", "check_suite")
+	missingReq.Header.Set("X-GitHub-Delivery", "delivery-test")
+	missingReq.Header.Set("X-Hub-Signature-256", "must-not-be-logged")
+	missingRec := httptest.NewRecorder()
+	router.ServeHTTP(missingRec, missingReq)
+	if missingRec.Code != http.StatusNotFound {
+		t.Fatalf("unmatched route: got %d, want 404", missingRec.Code)
+	}
+	if !strings.Contains(logs.String(), "GitHub webhook request did not match a route") ||
+		!strings.Contains(logs.String(), `"event":"check_suite"`) ||
+		!strings.Contains(logs.String(), `"delivery_id":"delivery-test"`) {
+		t.Errorf("route miss diagnostics are incomplete: %s", logs.String())
+	}
+	if strings.Contains(logs.String(), "must-not-be-logged") {
+		t.Errorf("route miss diagnostics leaked a signature: %s", logs.String())
 	}
 }
 

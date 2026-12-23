@@ -10,8 +10,6 @@ import (
 )
 
 const (
-	// A single file's diff larger than this is skipped rather than split.
-	maxFileTokens = 30_000
 	// Full file content is added for context only when it is this small.
 	maxContextTokens = 8_000
 	// Smaller batches keep the model's attention on each file.
@@ -50,10 +48,10 @@ type Skipped struct {
 	Path, Reason string
 }
 
-// estimateTokens is deliberately pessimistic: code averages about 3.5
-// characters per token.
+// estimateTokens assumes two characters per token, then batching adds further
+// prompt overhead. This intentionally overestimates typical source code.
 func estimateTokens(s string) int {
-	return len(s)/3 + 1
+	return len(s)/2 + 1
 }
 
 // SelectFiles keeps the files worth reviewing and parses their diffs.
@@ -71,9 +69,6 @@ func SelectFiles(files []github.File, settings Settings) ([]*FileInput, []Skippe
 		case f.Patch == "":
 			// Binary files, and diffs GitHub will not show.
 			skipped = append(skipped, Skipped{f.Filename, "no text diff"})
-			continue
-		case estimateTokens(f.Patch) > maxFileTokens:
-			skipped = append(skipped, Skipped{f.Filename, "diff too large"})
 			continue
 		}
 
@@ -102,43 +97,210 @@ func (f *FileInput) SetContent(content []byte) {
 }
 
 func (f *FileInput) tokens() int {
-	return estimateTokens(f.Patch.Annotate()) + estimateTokens(f.Content)
+	if f == nil {
+		return 0
+	}
+	renderable := *f
+	if renderable.Patch == nil {
+		renderable.Patch = &diff.Patch{}
+	}
+	var b strings.Builder
+	renderFile(&b, &renderable, true)
+	return estimateTokens(b.String())
 }
 
 // BuildBatches groups files into requests. Files beyond maxTotalTokens are
 // skipped, largest last, so as many files as possible are reviewed.
 func BuildBatches(files []*FileInput, maxTotalTokens int) ([]Batch, []Skipped) {
+	return BuildBatchesWithLimit(files, maxTotalTokens, maxBatchTokens)
+}
+
+// BuildBatchesWithLimit also applies a per-request input allowance. Oversized
+// diffs are split on line boundaries while retaining their original line
+// numbers. Lines that cannot fit on their own are reported as skipped.
+func BuildBatchesWithLimit(files []*FileInput, maxTotalTokens, maxInputTokens int) ([]Batch, []Skipped) {
 	ordered := append([]*FileInput(nil), files...)
-	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].tokens() < ordered[j].tokens() })
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i] == nil {
+			return false
+		}
+		if ordered[j] == nil {
+			return true
+		}
+		return ordered[i].tokens() < ordered[j].tokens()
+	})
 
 	var batches []Batch
 	var skipped []Skipped
 	var current Batch
 	currentTokens, total := 0, 0
+	batchLimit := min(maxBatchTokens, maxInputTokens)
 
 	for _, f := range ordered {
-		t := f.tokens()
-		if t > maxBatchTokens && f.Content != "" {
-			f.Content = ""
-			t = f.tokens()
-		}
-		if total+t > maxTotalTokens {
-			skipped = append(skipped, Skipped{f.Path, "pull request exceeds the review size limit"})
+		if f == nil || f.Patch == nil {
+			path := ""
+			if f != nil {
+				path = f.Path
+			}
+			skipped = append(skipped, Skipped{path, "diff could not be parsed"})
 			continue
 		}
-		if currentTokens+t > maxBatchTokens && len(current.Files) > 0 {
-			batches = append(batches, current)
-			current, currentTokens = Batch{}, 0
+
+		chunks, oversized := splitOversizedFile(f, maxInputTokens)
+		skipped = append(skipped, oversized...)
+		for _, chunk := range chunks {
+			t := chunk.tokens()
+			if total+t > maxTotalTokens {
+				skipped = append(skipped, Skipped{chunk.Path, "pull request exceeds the review size limit"})
+				continue
+			}
+			if currentTokens+t > batchLimit && len(current.Files) > 0 {
+				batches = append(batches, current)
+				current, currentTokens = Batch{}, 0
+			}
+			current.Files = append(current.Files, chunk)
+			currentTokens += t
+			total += t
 		}
-		current.Files = append(current.Files, f)
-		currentTokens += t
-		total += t
 	}
 	if len(current.Files) > 0 {
 		batches = append(batches, current)
 	}
 
 	return batches, skipped
+}
+
+func splitOversizedFile(file *FileInput, maxTokens int) ([]*FileInput, []Skipped) {
+	if maxTokens <= 0 {
+		return nil, []Skipped{{file.Path, "no input-token allowance is available"}}
+	}
+	if file.tokens() <= maxTokens {
+		return []*FileInput{file}, nil
+	}
+
+	source := *file
+	source.Content = ""
+	if source.tokens() <= maxTokens {
+		return []*FileInput{&source}, nil
+	}
+
+	empty := source
+	empty.Patch = &diff.Patch{}
+	wrapperTokens := empty.tokens() + 16
+	if wrapperTokens >= maxTokens {
+		return nil, []Skipped{{file.Path, "file metadata exceeds the per-request token allowance"}}
+	}
+
+	var chunks []*FileInput
+	var skipped []Skipped
+	var current *FileInput
+	var currentHunk *diff.Hunk
+	usedTokens := 0
+
+	flush := func() {
+		if current != nil && patchHasLines(current.Patch) {
+			chunks = append(chunks, current)
+		}
+		current = nil
+		currentHunk = nil
+		usedTokens = 0
+	}
+
+	for _, original := range source.Patch.Hunks {
+		oldCursor, newCursor := original.OldStart, original.NewStart
+		currentHunk = nil
+
+		for _, line := range original.Lines {
+			for {
+				oldStart, newStart := oldCursor, newCursor
+				if line.Kind == diff.Added && oldStart > original.OldStart {
+					oldStart--
+				}
+				if line.Kind == diff.Removed && newStart > original.NewStart {
+					newStart--
+				}
+
+				headerTokens := 0
+				if currentHunk == nil {
+					header := fmt.Sprintf("@@ -%d,%d +%d,%d @@ %s\n",
+						oldStart, original.OldLines, newStart, original.NewLines, original.Header)
+					headerTokens = estimateTokens(header) + 12
+				}
+				lineTokens := estimateTokens(annotatedLine(line)) + 2
+				if current == nil {
+					chunk := source
+					chunk.Patch = &diff.Patch{}
+					current = &chunk
+					usedTokens = wrapperTokens
+				}
+				if usedTokens+headerTokens+lineTokens > maxTokens && patchHasLines(current.Patch) {
+					flush()
+					continue
+				}
+				if usedTokens+headerTokens+lineTokens > maxTokens {
+					lineNumber := line.NewNo
+					if line.Kind == diff.Removed {
+						lineNumber = line.OldNo
+					}
+					skipped = append(skipped, Skipped{file.Path,
+						fmt.Sprintf("diff line %d exceeds the per-request token allowance", lineNumber)})
+					advanceLine(&oldCursor, &newCursor, line.Kind)
+					break
+				}
+
+				if currentHunk == nil {
+					current.Patch.Hunks = append(current.Patch.Hunks, diff.Hunk{
+						OldStart: oldStart,
+						NewStart: newStart,
+						Header:   original.Header,
+					})
+					currentHunk = &current.Patch.Hunks[len(current.Patch.Hunks)-1]
+					usedTokens += headerTokens
+				}
+				currentHunk.Lines = append(currentHunk.Lines, line)
+				if line.Kind != diff.Added {
+					currentHunk.OldLines++
+				}
+				if line.Kind != diff.Removed {
+					currentHunk.NewLines++
+				}
+				usedTokens += lineTokens
+				advanceLine(&oldCursor, &newCursor, line.Kind)
+				break
+			}
+		}
+	}
+	flush()
+	return chunks, skipped
+}
+
+func annotatedLine(line diff.Line) string {
+	switch line.Kind {
+	case diff.Added:
+		return fmt.Sprintf("+ R%d | %s\n", line.NewNo, line.Text)
+	case diff.Removed:
+		return fmt.Sprintf("- L%d | %s\n", line.OldNo, line.Text)
+	default:
+		return fmt.Sprintf("  L%d/R%d | %s\n", line.OldNo, line.NewNo, line.Text)
+	}
+}
+
+func advanceLine(oldCursor, newCursor *int, kind diff.Kind) {
+	if kind != diff.Added {
+		*oldCursor++
+	}
+	if kind != diff.Removed {
+		*newCursor++
+	}
+}
+
+func patchHasLines(patch *diff.Patch) bool {
+	for _, hunk := range patch.Hunks {
+		if len(hunk.Lines) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (b Batch) tokens() int {

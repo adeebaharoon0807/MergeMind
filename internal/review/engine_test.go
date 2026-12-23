@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/adeebaharoon0807/MergeMind/internal/diff"
 	"github.com/adeebaharoon0807/MergeMind/internal/github"
 	"github.com/adeebaharoon0807/MergeMind/internal/llm"
 	"github.com/adeebaharoon0807/MergeMind/internal/models"
@@ -240,6 +242,216 @@ func TestIncompleteAndFailedRequests(t *testing.T) {
 	if !errors.As(err, &rl) {
 		t.Errorf("got %v, want the rate limit error", err)
 	}
+
+	malformed := &fakeLLM{review: func(string) (string, error) {
+		return "", &llm.IncompleteError{Reason: "output is not valid JSON", InvalidOutput: true}
+	}}
+	_, err = newEngine(malformed).Run(context.Background(), PRInfo{}, ParseSettings(nil),
+		selectOne(t, "main.go", goPatch), nil, (&recorder{}).record)
+	if !errors.Is(err, llm.ErrInvalidResponse) {
+		t.Errorf("got %v, want malformed model output to be a permanent format error", err)
+	}
+}
+
+func TestRequiresPartialStatusForUnreviewedFiles(t *testing.T) {
+	tests := []struct {
+		reason string
+		want   bool
+	}{
+		{reason: "ignored by path rules", want: false},
+		{reason: "no text diff", want: false},
+		{reason: "file exceeded the review request budget", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.reason, func(t *testing.T) {
+			got := requiresPartialStatus([]Skipped{{Path: "file.go", Reason: tt.reason}})
+			if got != tt.want {
+				t.Errorf("requiresPartialStatus() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunKeepsSuccessfulBatchesWhenAnotherFails(t *testing.T) {
+	fake := &fakeLLM{
+		review: func(user string) (string, error) {
+			if strings.Contains(user, `path="bad.go"`) {
+				return "", errors.New("provider request failed")
+			}
+			return `{"summary":"The good file was reviewed.","findings":[]}`, nil
+		},
+	}
+	batches := append(selectOne(t, "good.go", goPatch), selectOne(t, "bad.go", goPatch)...)
+
+	result, err := newEngine(fake).Run(context.Background(), PRInfo{}, ParseSettings(nil), batches, nil, (&recorder{}).record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Summary != "The good file was reviewed." {
+		t.Errorf("successful batch result was lost: %q", result.Summary)
+	}
+	if len(result.Notes) != 1 || !strings.Contains(result.Notes[0], "bad.go") {
+		t.Errorf("partial failure was not reported clearly: %v", result.Notes)
+	}
+	if !result.Partial {
+		t.Error("a result with an unreviewed batch must be marked partial")
+	}
+}
+
+func TestBuildBatchesUsesFullRequestBudget(t *testing.T) {
+	const lineCount = 300
+	patch := fmt.Sprintf("@@ -0,0 +1,%d @@\n", lineCount)
+	for range lineCount {
+		patch += "+" + strings.Repeat("x", 120) + "\n"
+	}
+	files, skipped := SelectFiles([]github.File{{Filename: "large.go", Status: "added", Patch: patch}}, ParseSettings(nil))
+	if len(skipped) != 0 {
+		t.Fatalf("large diff was skipped before batching: %v", skipped)
+	}
+
+	engine := NewEngine(&fakeLLM{}, EngineConfig{
+		ReviewModel: "claude-opus-5-5", RequestTokenBudget: 7000,
+	})
+	if engine.cfg.MaxOutputTokens != 2800 {
+		t.Fatalf("got %d completion tokens for a 7000-token request budget; want 2800",
+			engine.cfg.MaxOutputTokens)
+	}
+	pr := PRInfo{Repo: "owner/repo", Number: 1, Title: "Large change"}
+	batches, skipped, err := engine.BuildBatches(files, 100_000, pr, ParseSettings(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(skipped) != 0 || len(batches) < 2 {
+		t.Fatalf("expected the large diff to split without omission, got %d batches and skipped %v", len(batches), skipped)
+	}
+	for i, batch := range batches {
+		estimated := estimateRequestTokens(reviewSystemPrompt, reviewPrompt(pr, ParseSettings(nil), batch),
+			reviewSchema, engine.cfg.MaxOutputTokens)
+		if estimated > engine.cfg.RequestTokenBudget {
+			t.Errorf("batch %d estimated at %d tokens, over the %d-token request budget",
+				i+1, estimated, engine.cfg.RequestTokenBudget)
+		}
+	}
+}
+
+func TestCompleteRejectsOverBudgetBeforeSending(t *testing.T) {
+	fake := &fakeLLM{review: func(string) (string, error) {
+		return `{"summary":"unexpected","findings":[]}`, nil
+	}}
+	engine := NewEngine(fake, EngineConfig{
+		ReviewModel: "claude-opus-5-5", MaxOutputTokens: 100, RequestTokenBudget: 500,
+	})
+	var out reviewOutput
+	ok, err := engine.complete(context.Background(), StageReview, engine.cfg.ReviewModel,
+		reviewSystemPrompt, strings.Repeat("x", 3000), reviewSchema, &out, nil, 1, 1, 1)
+	if err == nil || ok {
+		t.Fatalf("got ok=%v err=%v, want a preflight rejection", ok, err)
+	}
+	if len(fake.requests) != 0 {
+		t.Errorf("sent %d requests despite exceeding the token budget", len(fake.requests))
+	}
+}
+
+func TestDecodeStructuredOutputRequiresValidSchemaShape(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "valid review",
+			raw:  `{"summary":"Reviewed","findings":[]}`,
+		},
+		{
+			name: "missing required root field",
+			raw:  `{"summary":"Reviewed"}`,
+			want: "findings",
+		},
+		{
+			name: "invalid JSON",
+			raw:  `{"summary":`,
+			want: "decode structured response",
+		},
+		{
+			name: "unknown property",
+			raw:  `{"summary":"Reviewed","findings":[],"extra":true}`,
+			want: "unknown field",
+		},
+		{
+			name: "invalid enum",
+			raw: `{"summary":"Reviewed","findings":[{"path":"a.go","side":"RIGHT","start_line":1,"end_line":1,` +
+				`"category":"unknown","severity":"high","confidence":0.9,"title":"Bug","body":"Details","suggestion":""}]}`,
+			want: "invalid category or severity",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var output reviewOutput
+			err := decodeStructuredOutput(json.RawMessage(tt.raw), &output)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("valid output rejected: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("got %v, want an error containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestLargeFileChunksKeepOriginalLineNumbers(t *testing.T) {
+	const lineCount = 120
+	patch := fmt.Sprintf("@@ -0,0 +1,%d @@\n", lineCount)
+	for range lineCount {
+		patch += "+" + strings.Repeat("x", 60) + "\n"
+	}
+	files, skipped := SelectFiles([]github.File{{Filename: "large.go", Status: "added", Patch: patch}}, ParseSettings(nil))
+	if len(skipped) != 0 {
+		t.Fatalf("unexpected selection skips: %v", skipped)
+	}
+	batches, skipped := BuildBatchesWithLimit(files, 100_000, 900)
+	if len(skipped) != 0 || len(batches) < 2 {
+		t.Fatalf("expected split chunks with no omitted lines, got %d batches and %v", len(batches), skipped)
+	}
+
+	seen := map[int]bool{}
+	for _, batch := range batches {
+		if batch.tokens() > 900 {
+			t.Errorf("chunk has %d tokens, over 900", batch.tokens())
+		}
+		for _, file := range batch.Files {
+			for _, hunk := range file.Patch.Hunks {
+				for _, line := range hunk.Lines {
+					if line.Kind == diff.Added {
+						seen[line.NewNo] = true
+						if !file.Patch.Commentable(diff.Right, line.NewNo, line.NewNo) {
+							t.Errorf("split chunk lost the commentable location for line %d", line.NewNo)
+						}
+					}
+				}
+			}
+		}
+	}
+	for line := 1; line <= lineCount; line++ {
+		if !seen[line] {
+			t.Errorf("new diff line %d was lost while splitting", line)
+		}
+	}
+}
+
+func TestOversizedDiffLineIsExplicitlySkipped(t *testing.T) {
+	patch := "@@ -0,0 +1,1 @@\n+" + strings.Repeat("x", 3000)
+	files, skipped := SelectFiles([]github.File{{Filename: "huge-line.go", Status: "added", Patch: patch}}, ParseSettings(nil))
+	if len(skipped) != 0 {
+		t.Fatalf("unexpected file selection skip: %v", skipped)
+	}
+	batches, skipped := BuildBatchesWithLimit(files, 100_000, 500)
+	if len(batches) != 0 || len(skipped) != 1 || skipped[0].Path != "huge-line.go" ||
+		!strings.Contains(skipped[0].Reason, "exceeds the per-request token allowance") {
+		t.Errorf("oversized line was not reported: batches=%v skipped=%v", batches, skipped)
+	}
 }
 
 func TestNoFindingsSkipsVerification(t *testing.T) {
@@ -283,15 +495,20 @@ func TestBuildBatchesRespectsLimits(t *testing.T) {
 	files, _ := SelectFiles(inputs, ParseSettings(nil))
 
 	batches, skipped := BuildBatches(files, 80_000)
-	total := 0
+	seen := map[string]bool{}
 	for _, b := range batches {
 		if b.tokens() > maxBatchTokens {
 			t.Errorf("batch of %d tokens exceeds the limit", b.tokens())
 		}
-		total += len(b.Files)
+		for _, file := range b.Files {
+			seen[file.Path] = true
+		}
 	}
-	if total+len(skipped) != 4 || len(skipped) == 0 {
-		t.Errorf("reviewed %d and skipped %d of 4 files", total, len(skipped))
+	for _, excluded := range skipped {
+		seen[excluded.Path] = true
+	}
+	if len(seen) != 4 || len(skipped) == 0 {
+		t.Errorf("not every input file was accounted for: seen=%v skipped=%v", seen, skipped)
 	}
 }
 

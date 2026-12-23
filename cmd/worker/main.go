@@ -99,7 +99,7 @@ func run() error {
 		llmClient = llm.NewAnthropic(cfg.LLM.APIKey, cfg.LLM.BaseURL)
 	case "groq":
 		apiKeyName = "GROQ_API_KEY"
-		llmClient = llm.NewGroq(cfg.LLM.APIKey, cfg.LLM.BaseURL)
+		llmClient = llm.NewGroqWithTPMBudget(cfg.LLM.APIKey, cfg.LLM.BaseURL, cfg.LLM.GroqTPMBudget)
 	default:
 		return fmt.Errorf("unsupported LLM provider %q", cfg.LLM.Provider)
 	}
@@ -109,10 +109,11 @@ func run() error {
 	processor := webhook.NewProcessor(store, app, log, cfg.GitHubAppSlug)
 
 	engine := review.NewEngine(llmClient, review.EngineConfig{
-		ReviewModel: cfg.LLM.Model,
-		VerifyModel: cfg.LLM.VerifyModel,
-		Effort:      cfg.LLM.Effort,
-		Logger:      log,
+		ReviewModel:        cfg.LLM.Model,
+		VerifyModel:        cfg.LLM.VerifyModel,
+		Effort:             cfg.LLM.Effort,
+		RequestTokenBudget: cfg.LLM.GroqRequestTokenBudget,
+		Logger:             log,
 	})
 	runner := review.NewRunner(store, reviewApp, engine, log, review.RunnerConfig{
 		MonthlyBudgetMicroUSD: cfg.LLM.MonthlyBudgetMicroUSD,

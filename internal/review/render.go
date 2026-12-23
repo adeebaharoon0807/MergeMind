@@ -123,6 +123,8 @@ type CheckResult struct {
 	Conclusion, Title, Summary string
 }
 
+const partialReviewStatusReason = "partial review: some changes could not be reviewed or verified"
+
 // PublishedCheck is the check for a run whose review was published.
 func PublishedCheck(run models.ReviewRun, findings []models.Finding, settings Settings) CheckResult {
 	reported := 0
@@ -146,6 +148,10 @@ func PublishedCheck(run models.ReviewRun, findings []models.Finding, settings Se
 	if res.Summary == "" {
 		res.Summary = res.Title + "."
 	}
+	if run.StatusReason == partialReviewStatusReason {
+		res.Conclusion = "failure"
+		res.Title = "Partial review"
+	}
 
 	return res
 }
@@ -158,6 +164,13 @@ func FinishedCheck(run models.ReviewRun) CheckResult {
 	case models.RunSkipped:
 		return CheckResult{Conclusion: "skipped", Title: "Not reviewed", Summary: capitalize(run.StatusReason) + "."}
 	default:
+		if run.StatusReason == partialReviewStatusReason {
+			summary := strings.TrimSpace(run.Summary)
+			if summary == "" {
+				summary = capitalize(run.StatusReason) + "."
+			}
+			return CheckResult{Conclusion: "failure", Title: "Partial review", Summary: truncate(sanitize(summary, maxCheckChars), maxCheckChars)}
+		}
 		return CheckResult{Conclusion: "neutral", Title: "Review failed", Summary: capitalize(run.StatusReason) + "."}
 	}
 }

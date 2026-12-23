@@ -34,6 +34,11 @@ func NewWebhookHandler(log *slog.Logger, store *repository.Store, secret string)
 }
 
 func (h *WebhookHandler) GitHub(c *gin.Context) {
+	h.log.Info("GitHub webhook handler started",
+		"request_id", c.GetString(middleware.RequestIDKey),
+		"method", c.Request.Method,
+		"path", c.Request.URL.Path,
+	)
 	if h.secret == "" || h.store == nil {
 		respondError(c, http.StatusServiceUnavailable, "Webhooks are not configured")
 		return
@@ -74,6 +79,12 @@ func (h *WebhookHandler) GitHub(c *gin.Context) {
 	if len(envelope.Action) > maxHeaderValue {
 		envelope.Action = envelope.Action[:maxHeaderValue]
 	}
+	h.log.Info("GitHub webhook signature verified",
+		"request_id", c.GetString(middleware.RequestIDKey),
+		"delivery_id", deliveryID,
+		"event", event,
+		"action", envelope.Action,
+	)
 
 	ctx := c.Request.Context()
 	var created bool

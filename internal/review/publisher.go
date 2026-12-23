@@ -141,13 +141,22 @@ func (p *Publisher) publish(ctx context.Context, rc *repository.ReviewContext, l
 	}
 
 	return p.store.Transaction(ctx, func(tx *repository.Store) error {
-		err := tx.TransitionRun(ctx, run.ID, models.RunPublishing, models.RunCompleted, "")
+		to := models.RunCompleted
+		reason := ""
+		if run.StatusReason == partialReviewStatusReason {
+			to = models.RunFailed
+			reason = run.StatusReason
+		}
+		err := tx.TransitionRun(ctx, run.ID, models.RunPublishing, to, reason)
 		if errors.Is(err, repository.ErrConflict) {
 			// Superseded while publishing; what was posted stays posted.
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if to == models.RunFailed {
+			return nil
 		}
 		return tx.SetLastReviewedSHA(ctx, rc.PullRequest.ID, run.HeadSHA)
 	})
