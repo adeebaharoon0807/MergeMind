@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/adeebaharoon0807/MergeMind/internal/github"
@@ -20,6 +21,9 @@ const (
 	// Longer than the review:run task timeout, so a live attempt never loses
 	// its lease. A crashed attempt's run can be claimed after this.
 	runLease = 35 * time.Minute
+	// An attempt stops this long before its task times out, so that it can
+	// still hand the rest of the review to another attempt.
+	attemptMargin = time.Minute
 	// File contents fetched at once.
 	contentParallelism = 5
 	// GitHub's compare API lists at most 300 files.
@@ -82,7 +86,13 @@ func (r *Runner) Handle(ctx context.Context, payload []byte) error {
 	}
 
 	log := r.log.With("run_id", rc.Run.ID, "repository", rc.Repository.FullName, "pull_request", rc.PullRequest.Number)
-	err = r.review(ctx, rc, log)
+	workCtx, cancel := ctx, context.CancelFunc(func() {})
+	if deadline, ok := ctx.Deadline(); ok {
+		workCtx, cancel = context.WithDeadline(ctx, deadline.Add(-attemptMargin))
+	}
+	defer cancel()
+	var answered atomic.Int64
+	err = r.review(workCtx, rc, log, &answered)
 	if err == nil {
 		return nil
 	}
@@ -99,6 +109,12 @@ func (r *Runner) Handle(ctx context.Context, payload []byte) error {
 
 	if retry := asRetryAfter(err); retry != nil {
 		return retry
+	}
+	// Each such attempt finishes some of a limited number of requests, so this
+	// cannot go on forever.
+	if ctx.Err() == nil && errors.Is(workCtx.Err(), context.DeadlineExceeded) && answered.Load() > 0 {
+		log.Info("review needs more time and will continue", "requests_finished", answered.Load())
+		return &queue.RetryAfterError{After: time.Second, PreserveOutboxAge: true, Err: errors.New("review continues in another attempt")}
 	}
 
 	if permanent(err) || queue.IsLastAttempt(ctx) {
@@ -125,7 +141,7 @@ func (r *Runner) claimConflict(ctx context.Context, runID int64) error {
 	return nil
 }
 
-func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *slog.Logger) error {
+func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *slog.Logger, answered *atomic.Int64) error {
 	if reason := notReviewable(rc); reason != "" {
 		return r.finish(ctx, rc.Run.ID, models.RunSkipped, reason)
 	}
@@ -200,7 +216,7 @@ func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *
 	log.Info("review started", "mode", mode, "files", len(selected), "batches", len(batches),
 		"skipped_files", len(skipped), "reserved_micro_usd", estimate)
 
-	result, err := r.engine.Run(ctx, info, settings, batches, prior, r.recorder(rc.Run.ID))
+	result, err := r.engine.Run(ctx, info, settings, batches, prior, r.recorder(rc.Run.ID, answered))
 	if err != nil {
 		return err
 	}
@@ -342,12 +358,16 @@ func loadRepoConfig(ctx context.Context, gh *github.Client, repo, baseSHA string
 }
 
 // recorder saves each model call and renews the lease. Saving fails once the
-// run is superseded, which stops the remaining requests.
-func (r *Runner) recorder(runID int64) Recorder {
+// run is superseded, which stops the remaining requests. answered counts the
+// responses that are new in this attempt.
+func (r *Runner) recorder(runID int64, answered *atomic.Int64) Recorder {
 	return func(stage string, resp *llm.Response) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
+		if resp.Cached {
+			return r.extendLease(ctx, runID)
+		}
 		err := r.store.InsertLLMCall(ctx, &models.LLMCall{
 			RunID:            runID,
 			Stage:            stage,
@@ -364,14 +384,18 @@ func (r *Runner) recorder(runID int64) Recorder {
 		if err != nil {
 			return err
 		}
-		if err := r.store.ExtendLease(ctx, runID, runLease); errors.Is(err, repository.ErrConflict) {
-			return errSuperseded
-		} else if err != nil {
-			return err
-		}
+		answered.Add(1)
 
-		return nil
+		return r.extendLease(ctx, runID)
 	}
+}
+
+func (r *Runner) extendLease(ctx context.Context, runID int64) error {
+	err := r.store.ExtendLease(ctx, runID, runLease)
+	if errors.Is(err, repository.ErrConflict) {
+		return errSuperseded
+	}
+	return err
 }
 
 // finish ends a running run and settles its budget. A run that was

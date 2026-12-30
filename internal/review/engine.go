@@ -53,6 +53,14 @@ type Engine struct {
 
 var errRecordResponse = errors.New("failed to record model response")
 
+// stopsRun reports errors that end the attempt instead of leaving one batch
+// out. After a daily quota error every other batch would fail as well, so the
+// run waits for the quota and then continues.
+func stopsRun(err error) bool {
+	var dailyQuota *llm.DailyQuotaError
+	return errors.Is(err, errRecordResponse) || errors.As(err, &dailyQuota)
+}
+
 type indexRange struct {
 	start int
 	end   int
@@ -99,8 +107,8 @@ func (e *Engine) BuildBatches(files []*FileInput, maxTotalTokens int, pr PRInfo,
 		return nil, nil, fmt.Errorf("review instructions and output allowance exceed the configured %d-token request budget", e.cfg.RequestTokenBudget)
 	}
 
-	// Reserve additional room for token-estimation error in the diff portion.
-	inputLimit := available * 5 / 6
+	// Leave room for the margin EstimateRequestTokens adds to the diff.
+	inputLimit := available * 20 / 21
 	batches, skipped := BuildBatchesWithLimit(files, maxTotalTokens, inputLimit)
 	return batches, skipped, nil
 }
@@ -146,7 +154,7 @@ func (e *Engine) estimateMicro(batches []Batch, pr *PRInfo, settings Settings) (
 			input = int64(estimateInputTokens(reviewSystemPrompt, reviewPrompt(*pr, settings, b), reviewSchema))
 		} else {
 			base := b.tokens() + estimateTokens(reviewSystemPrompt) + estimateTokens(string(reviewSchema))
-			input = int64(base + base/5 + 128)
+			input = int64(base + base/20 + 128)
 		}
 		total += reviewPrice.EstimateMicro(input, e.cfg.MaxOutputTokens)
 		// Verification shows the diffs again, without full file content.
@@ -157,8 +165,7 @@ func (e *Engine) estimateMicro(batches []Batch, pr *PRInfo, settings Settings) (
 }
 
 func estimateInputTokens(system, user string, schema json.RawMessage) int {
-	base := estimateTokens(system) + estimateTokens(user) + estimateTokens(string(schema))
-	return base + base/5 + 128
+	return llm.EstimateRequestTokens(0, system, user, string(schema))
 }
 
 func estimateRequestTokens(system, user string, schema json.RawMessage, output int64) int {
@@ -205,7 +212,7 @@ func (e *Engine) Run(ctx context.Context, pr PRInfo, settings Settings, batches 
 			if err != nil {
 				e.log.Warn("review batch failed", "run_id", pr.RunID, "batch_index", i+1,
 					"batch_count", len(batches), "model", e.cfg.ReviewModel, "duration", time.Since(started), "error", err)
-				if errors.Is(err, errRecordResponse) {
+				if stopsRun(err) {
 					fatalMu.Lock()
 					if fatalErr == nil {
 						fatalErr = err
@@ -327,7 +334,7 @@ func (e *Engine) verify(ctx context.Context, pr PRInfo, files map[string][]*File
 			if err != nil {
 				e.log.Warn("verification batch failed", "run_id", pr.RunID, "batch_index", batchIndex+1,
 					"batch_count", chunkCount, "model", e.cfg.VerifyModel, "duration", time.Since(started), "error", err)
-				if errors.Is(err, errRecordResponse) {
+				if stopsRun(err) {
 					fatalMu.Lock()
 					if fatalErr == nil {
 						fatalErr = err

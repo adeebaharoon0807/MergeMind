@@ -45,8 +45,9 @@ type Dashboard struct {
 	Sessions *auth.Sessions
 	States   *auth.States
 	Resolver *auth.Resolver
-	// App reads .mergemind.yml for the settings view. Without it the file's
-	// status is "unavailable".
+	// App reads .mergemind.yml for the settings view and looks up pull requests
+	// MergeMind has not seen. Without it the file's status is "unavailable" and
+	// only known pull requests can be reviewed.
 	App  review.GitHubApp
 	HTTP *http.Client
 	Log  *slog.Logger

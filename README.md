@@ -141,6 +141,11 @@ is `openai/gpt-oss-120b`. Its verification model defaults to `GROQ_MODEL`.
 Groq uses strict JSON Schema output and accepts `low`, `medium`, or `high`
 reasoning effort. Model rates are tracked in `internal/llm/pricing.go`.
 
+A large pull request can need more time or quota than one attempt has. Finished
+model responses are kept in `run_responses` until the run ends, so the next
+attempt continues from there. When a provider's daily quota runs out, the run
+waits for the reset the provider reports and then continues.
+
 Gemini requests share a per-worker limiter: at most 3 requests per minute and
 one in flight. `GEMINI_REQUESTS_PER_MINUTE` can lower that cap; the default
 `GEMINI_REQUESTS_PER_DAY=20` can also be lowered when the Google project is

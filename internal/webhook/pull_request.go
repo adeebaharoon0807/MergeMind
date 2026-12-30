@@ -41,7 +41,7 @@ func (p *Processor) pullRequest(ctx context.Context, tx *repository.Store, event
 		return outcome{}, err
 	}
 
-	pr, err := pullRequestModel(repo.ID, &event.PullRequest)
+	pr, err := PullRequestModel(repo.ID, &event.PullRequest)
 	if err != nil {
 		return outcome{}, err
 	}
@@ -81,7 +81,8 @@ func supersede(ctx context.Context, tx *repository.Store, pullRequestID int64, r
 	return review.CloseChecks(ctx, tx, ids)
 }
 
-func pullRequestModel(repositoryID int64, gh *github.PullRequest) (*models.PullRequest, error) {
+// PullRequestModel converts a pull request from an event or the REST API.
+func PullRequestModel(repositoryID int64, gh *github.PullRequest) (*models.PullRequest, error) {
 	if gh.Number < 1 || gh.Head.SHA == "" || gh.Base.SHA == "" || gh.UpdatedAt.IsZero() {
 		return nil, fmt.Errorf("%w: pull request is missing its number, commits or update time", errMalformed)
 	}

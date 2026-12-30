@@ -19,6 +19,7 @@ const (
 	maxGroqRetries       = 2
 	maxGroqRetryWait     = 2 * time.Minute
 	defaultGroqTPMBudget = 7000
+	defaultGroqDailyWait = time.Hour
 )
 
 // Groq calls Groq's OpenAI-compatible Chat Completions API.
@@ -208,17 +209,12 @@ func groqRequestBody(req Request, jsonObjectMode bool) ([]byte, error) {
 
 func estimateGroqRequestTokens(req Request, jsonObjectMode bool) int {
 	system := req.System
-	schemaTokens := len(req.Schema)/2 + 1
+	schema := string(req.Schema)
 	if jsonObjectMode {
 		system += "\n\nReturn only one JSON object matching this schema:\n" + string(req.Schema)
-		schemaTokens = 0
+		schema = ""
 	}
-	base := len(system)/2 + 1 + len(req.User)/2 + 1 + schemaTokens
-	estimated := base + base/5 + 128 + int(req.MaxTokens)
-	if estimated < 1 {
-		return 1
-	}
-	return estimated
+	return EstimateRequestTokens(req.MaxTokens, system, req.User, schema)
 }
 
 func (g *Groq) request(ctx context.Context, body []byte, tokens int) (*http.Response, []byte, uint64, error) {
@@ -399,6 +395,15 @@ func classifyGroq(resp *http.Response, body []byte, apiKey string) error {
 	case http.StatusNotFound, http.StatusRequestEntityTooLarge:
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, statusErr)
 	case http.StatusTooManyRequests:
+		// Groq names the limit, such as "tokens per day (TPD)". Waiting out a
+		// daily limit inside a request would only fail the rest of the review.
+		if strings.Contains(strings.ToLower(providerMessage), "per day") {
+			wait := groqRetryAfter(resp)
+			if wait <= 0 {
+				wait = defaultGroqDailyWait
+			}
+			return &DailyQuotaError{ResetAt: time.Now().Add(max(wait, time.Minute))}
+		}
 		return &RateLimitError{RetryAfter: groqRetryAfter(resp), Err: statusErr}
 	case http.StatusRequestTimeout:
 		return &TransientError{StatusCode: resp.StatusCode, RetryAfter: groqRetryAfter(resp), Err: statusErr}

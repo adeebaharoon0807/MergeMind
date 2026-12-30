@@ -7,13 +7,14 @@ import (
 
 	"github.com/adeebaharoon0807/MergeMind/internal/diff"
 	"github.com/adeebaharoon0807/MergeMind/internal/github"
+	"github.com/adeebaharoon0807/MergeMind/internal/llm"
 )
 
 const (
 	// Full file content is added for context only when it is this small.
-	maxContextTokens = 8_000
+	maxContextTokens = 6_400
 	// Smaller batches keep the model's attention on each file.
-	maxBatchTokens = 40_000
+	maxBatchTokens = 32_000
 	// The description is author text; long ones add cost, not insight.
 	maxBodyChars = 4_000
 )
@@ -48,10 +49,8 @@ type Skipped struct {
 	Path, Reason string
 }
 
-// estimateTokens assumes two characters per token, then batching adds further
-// prompt overhead. This intentionally overestimates typical source code.
 func estimateTokens(s string) int {
-	return len(s)/2 + 1
+	return llm.EstimateTokens(s)
 }
 
 // SelectFiles keeps the files worth reviewing and parses their diffs.

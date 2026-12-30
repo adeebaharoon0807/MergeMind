@@ -48,6 +48,8 @@ type Response struct {
 	StopReason string
 	RequestID  string
 	Latency    time.Duration
+	// Cached means an earlier attempt already received and paid for this.
+	Cached bool
 }
 
 type Client interface {
@@ -81,14 +83,14 @@ func (e *TransientError) Error() string {
 }
 func (e *TransientError) Unwrap() error { return e.Err }
 
-// DailyQuotaError means Gemini's per-day request quota is exhausted. ResetAt
+// DailyQuotaError means the provider's per-day quota is exhausted. ResetAt
 // is when the worker should let queued work try again.
 type DailyQuotaError struct {
 	ResetAt time.Time
 }
 
 func (e *DailyQuotaError) Error() string {
-	return fmt.Sprintf("llm: Gemini daily request quota exhausted; queued review will retry after %s (Pacific time)", e.ResetAt.Format(time.RFC3339))
+	return fmt.Sprintf("llm: daily request quota exhausted; queued review will retry after %s", e.ResetAt.Format(time.RFC3339))
 }
 
 // IncompleteError means the model answered but the output cannot be used:

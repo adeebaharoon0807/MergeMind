@@ -108,7 +108,7 @@ func run() error {
 	}
 	processor := webhook.NewProcessor(store, app, log, cfg.GitHubAppSlug)
 
-	engine := review.NewEngine(llmClient, review.EngineConfig{
+	engine := review.NewEngine(review.NewResumableClient(llmClient, store, log), review.EngineConfig{
 		ReviewModel:        cfg.LLM.Model,
 		VerifyModel:        cfg.LLM.VerifyModel,
 		Effort:             cfg.LLM.Effort,

@@ -14,6 +14,9 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 )
 
+// cleanupTimeout is how long cancelled handlers may take to return.
+const cleanupTimeout = 5 * time.Second
+
 // Handler runs one task. It must be idempotent.
 type Handler func(ctx context.Context, payload []byte) error
 type TerminalFailureHandler func(ctx context.Context, payload []byte, reason string) error
@@ -36,6 +39,7 @@ type Worker struct {
 	relay   *Relay
 	sweeper *Sweeper
 	servers []*asynq.Server
+	active  sync.WaitGroup
 }
 
 func NewWorker(store *repository.Store, redis goredis.UniversalClient, log *slog.Logger, cfg WorkerConfig) (*Worker, error) {
@@ -111,8 +115,24 @@ func (w *Worker) Run(ctx context.Context) error {
 	<-ctx.Done()
 	loops.Wait()
 	w.shutdown(w.servers)
+	w.waitForHandlers()
 
 	return nil
+}
+
+// waitForHandlers gives handlers that outlasted the shutdown timeout, and were
+// just cancelled, a moment to clean up, such as releasing a review's lease.
+func (w *Worker) waitForHandlers() {
+	done := make(chan struct{})
+	go func() {
+		w.active.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(cleanupTimeout):
+		w.log.Warn("some tasks did not stop in time")
+	}
 }
 
 func (w *Worker) shutdown(servers []*asynq.Server) {
@@ -131,6 +151,9 @@ func (w *Worker) shutdown(servers []*asynq.Server) {
 // before Asynq forgets the task.
 func (w *Worker) track(handler Handler) asynq.HandlerFunc {
 	return func(ctx context.Context, task *asynq.Task) error {
+		w.active.Add(1)
+		defer w.active.Done()
+
 		id, ok := asynq.GetTaskID(ctx)
 		if !ok {
 			return Permanent(errors.New("task has no ID"))
