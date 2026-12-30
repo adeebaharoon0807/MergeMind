@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -15,8 +16,12 @@ import (
 	"github.com/adeebaharoon0807/MergeMind/internal/models"
 	"github.com/adeebaharoon0807/MergeMind/internal/repository"
 	"github.com/adeebaharoon0807/MergeMind/internal/review"
+	"github.com/adeebaharoon0807/MergeMind/internal/webhook"
 	"github.com/gin-gonic/gin"
 )
+
+// pullRequestTimeout bounds the GitHub call made to look up a pull request.
+const pullRequestTimeout = 10 * time.Second
 
 // repoConfigTimeout bounds the GitHub call made to show the settings file.
 const repoConfigTimeout = 2 * time.Second
@@ -208,6 +213,38 @@ func valueOr(p *bool, fallback bool) bool {
 	return *p
 }
 
+// ensurePullRequest fetches and stores a pull request whose events never
+// reached MergeMind, for example because it was opened before the App was
+// installed. It returns ErrNotFound if GitHub does not have it either.
+func (d *Dashboard) ensurePullRequest(ctx context.Context, ia *auth.InstallationAccess, repositoryID int64, number int) error {
+	scope := ia.Scope()
+	_, err := d.Store.PullRequestByNumber(ctx, scope, repositoryID, number)
+	if !errors.Is(err, repository.ErrNotFound) || d.App == nil {
+		return err
+	}
+	repo, err := d.Store.Repository(ctx, scope, repositoryID)
+	if err != nil {
+		return err
+	}
+
+	ghCtx, cancel := context.WithTimeout(ctx, pullRequestTimeout)
+	defer cancel()
+	gh, err := d.App.Installation(ia.GitHubID).GetPullRequest(ghCtx, repo.FullName, number)
+	if errors.Is(err, github.ErrNotFound) {
+		return repository.ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("get pull request: %w", err)
+	}
+
+	pr, err := webhook.PullRequestModel(repositoryID, &gh.PullRequest)
+	if err != nil {
+		return err
+	}
+	_, err = d.Store.UpsertPullRequest(ctx, pr)
+	return err
+}
+
 // requestReview starts a full review of a pull request, as "@mergemind
 // review" does.
 func (d *Dashboard) requestReview(c *gin.Context) {
@@ -232,6 +269,15 @@ func (d *Dashboard) requestReview(c *gin.Context) {
 	ctx := c.Request.Context()
 	scope := ia.Scope()
 	userID := middleware.Session(c).UserID
+
+	if err := d.ensurePullRequest(ctx, ia, id, number); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			respondError(c, http.StatusNotFound, "Pull request not found in this repository; check the number")
+			return
+		}
+		d.internalError(c, "could not load pull request", err)
+		return
+	}
 
 	var run *models.ReviewRun
 	var conflict string
@@ -266,7 +312,7 @@ func (d *Dashboard) requestReview(c *gin.Context) {
 		})
 	})
 	if errors.Is(err, repository.ErrNotFound) {
-		respondError(c, http.StatusNotFound, "Pull request not found; MergeMind sees pull requests once they are opened or pushed to")
+		respondError(c, http.StatusNotFound, "Pull request not found in this repository; check the number")
 		return
 	}
 	if err != nil {

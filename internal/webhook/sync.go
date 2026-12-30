@@ -28,7 +28,7 @@ func (p *Processor) SyncInstallation(ctx context.Context, payload []byte) error 
 		return p.markDeleted(ctx, task.InstallationGitHubID)
 	}
 	if err != nil {
-		return retryable(fmt.Errorf("get installation: %w", err))
+		return retryable(fmt.Errorf("get installation %d: %w", task.InstallationGitHubID, err))
 	}
 
 	var repos []github.Repository
@@ -36,7 +36,7 @@ func (p *Processor) SyncInstallation(ctx context.Context, payload []byte) error 
 		// A suspended installation cannot create tokens.
 		repos, err = p.app.Installation(gh.ID).ListInstallationRepos(ctx)
 		if err != nil {
-			return retryable(fmt.Errorf("list repositories: %w", err))
+			return retryable(fmt.Errorf("list repositories for installation %d: %w", gh.ID, err))
 		}
 	}
 
@@ -78,7 +78,7 @@ func (p *Processor) SyncInstallation(ctx context.Context, payload []byte) error 
 		return queue.Permanent(err)
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("persist installation %d sync: %w", gh.ID, err)
 	}
 
 	p.log.Info("installation synced", "installation_github_id", gh.ID, "repositories", len(repos))

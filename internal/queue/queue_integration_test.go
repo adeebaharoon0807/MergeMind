@@ -9,10 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/adeebaharoon0807/MergeMind/internal/llm"
 	"github.com/adeebaharoon0807/MergeMind/internal/models"
 	"github.com/adeebaharoon0807/MergeMind/internal/repository"
 	"github.com/adeebaharoon0807/MergeMind/internal/testutil"
@@ -175,6 +177,78 @@ func TestRateLimitDoesNotUseRetries(t *testing.T) {
 	}
 }
 
+func TestDailyQuotaDeferralExtendsTaskAge(t *testing.T) {
+	e := newEnv(t)
+	id := e.enqueue(t, TaskRunReview, 0)
+	before := e.message(t, id).AvailableAt
+	e.start(t, map[TaskType]Handler{TaskRunReview: func(context.Context, []byte) error {
+		return &RetryAfterError{
+			After:             time.Hour,
+			PreserveOutboxAge: true,
+			Err:               errors.New("Gemini daily request quota exhausted"),
+		}
+	}})
+
+	eventually(t, 10*time.Second, "outbox age deferral", func() bool {
+		return e.message(t, id).AvailableAt.After(before.Add(50 * time.Minute))
+	})
+}
+
+func TestExpiredReviewTaskFinalizesAssociatedRun(t *testing.T) {
+	e := newEnv(t)
+	id, err := Enqueue(t.Context(), e.store, TaskRunReview, RunReviewPayload{RunID: 55}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := testutil.OpenDB(t, e.databaseURL)
+	if err := db.Model(&models.OutboxMessage{}).Where("id = ?", id).
+		Update("available_at", time.Now().Add(-25*time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	finalized := make(chan string, 1)
+	var handlerCalls atomic.Int32
+	w, err := NewWorker(e.store, e.redis, testutil.Logger(), WorkerConfig{
+		Concurrency: 5, ReviewConcurrency: 2, ShutdownTimeout: 10 * time.Second,
+		Handlers: map[TaskType]Handler{
+			TaskRunReview: func(context.Context, []byte) error {
+				handlerCalls.Add(1)
+				return nil
+			},
+		},
+		TerminalFailures: map[TaskType]TerminalFailureHandler{
+			TaskRunReview: func(_ context.Context, payload []byte, reason string) error {
+				finalized <- string(payload) + ":" + reason
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("worker: %v", err)
+		}
+	})
+
+	select {
+	case got := <-finalized:
+		if !strings.Contains(got, "55") || !strings.Contains(got, "older than") {
+			t.Errorf("unexpected finalizer call %q", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("expired review task did not invoke its terminal failure handler")
+	}
+	if handlerCalls.Load() != 0 {
+		t.Errorf("expired task reached its handler %d times", handlerCalls.Load())
+	}
+}
+
 func TestFailureIsRetried(t *testing.T) {
 	e := newEnv(t)
 	var attempts atomic.Int32
@@ -187,6 +261,66 @@ func TestFailureIsRetried(t *testing.T) {
 	e.waitCompleted(t, e.enqueue(t, TaskProcessWebhook, 0), 90*time.Second)
 	if attempts.Load() != 2 {
 		t.Errorf("attempts=%d, want 2", attempts.Load())
+	}
+}
+
+func TestTransientReviewFailuresConsumeConfiguredRetryBudget(t *testing.T) {
+	e := newEnv(t)
+	var attempts atomic.Int32
+	var lastRetry atomic.Int32
+	var delays atomic.Int32
+	finalized := make(chan struct{}, 1)
+	w, err := NewWorker(e.store, e.redis, testutil.Logger(), WorkerConfig{
+		Concurrency: 5, ReviewConcurrency: 2, ShutdownTimeout: 10 * time.Second,
+		RetryDelayFunc: func(int, error, *asynq.Task) time.Duration {
+			delays.Add(1)
+			return time.Millisecond
+		},
+		Handlers: map[TaskType]Handler{
+			TaskRunReview: func(ctx context.Context, _ []byte) error {
+				retry, _ := asynq.GetRetryCount(ctx)
+				lastRetry.Store(int32(retry))
+				attempts.Add(1)
+				return &llm.TransientError{StatusCode: 503, Err: errors.New("provider unavailable")}
+			},
+		},
+		TerminalFailures: map[TaskType]TerminalFailureHandler{
+			TaskRunReview: func(context.Context, []byte, string) error {
+				finalized <- struct{}{}
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("worker: %v", err)
+		}
+	})
+
+	id, err := Enqueue(t.Context(), e.store, TaskRunReview, RunReviewPayload{RunID: 55}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-finalized:
+	case <-time.After(60 * time.Second):
+		t.Fatalf("review task did not reach terminal failure: attempts=%d last_retry=%d retries_scheduled=%d", attempts.Load(), lastRetry.Load(), delays.Load())
+	}
+	eventually(t, 10*time.Second, "failed outbox task", func() bool {
+		return e.message(t, id).FailedAt != nil
+	})
+	if want := taskConfigs[TaskRunReview].maxRetry + 1; int(attempts.Load()) != want {
+		t.Errorf("handler attempts=%d, want initial attempt plus %d retries", attempts.Load(), taskConfigs[TaskRunReview].maxRetry)
+	}
+	if got := lastRetry.Load(); got != int32(taskConfigs[TaskRunReview].maxRetry) {
+		t.Errorf("last Asynq retry count=%d, want %d", got, taskConfigs[TaskRunReview].maxRetry)
 	}
 }
 

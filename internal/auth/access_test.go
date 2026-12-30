@@ -1,10 +1,27 @@
 package auth
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/adeebaharoon0807/MergeMind/internal/github"
 )
+
+func TestResolverRequiresGitHubAppAuthorization(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"You must authenticate with an access token authorized to a GitHub App in order to list installations"}`))
+	}))
+	defer server.Close()
+
+	resolver := NewResolver(nil, nil, server.URL, nil)
+	_, err := resolver.Resolve(context.Background(), "session", &Session{Token: "user-token"})
+	if err != ErrAppAuthorizationRequired {
+		t.Fatalf("got %v, want ErrAppAuthorizationRequired", err)
+	}
+}
 
 func TestLevelOf(t *testing.T) {
 	tests := []struct {

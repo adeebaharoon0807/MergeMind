@@ -127,6 +127,33 @@ func TestPublishFallsBackWhenGitHubRefusesComments(t *testing.T) {
 	}
 }
 
+func TestPublishKeepsPartialRunFailedAndDoesNotAdvanceBaseline(t *testing.T) {
+	e := newRunEnv(t)
+	mustDo(t, e.db.Model(&models.PullRequest{}).Where("id = ?", e.pr.ID).
+		Update("last_reviewed_sha", oldSHA).Error)
+	mustDo(t, e.handle(t))
+	mustDo(t, e.db.Model(&models.ReviewRun{}).Where("id = ?", e.run.ID).
+		Updates(map[string]any{
+			"status_reason": partialReviewStatusReason,
+			"summary":       "Successful batches were kept. One batch could not be reviewed.",
+		}).Error)
+
+	e.publish(t)
+
+	run := e.reload(t)
+	if run.Status != models.RunFailed || run.StatusReason != partialReviewStatusReason ||
+		!strings.Contains(run.Summary, "Successful batches were kept") {
+		t.Errorf("partial review did not retain its failure state and summary: %+v", run)
+	}
+	if got := e.lastReviewed(t); got != oldSHA {
+		t.Errorf("partial review advanced the last-reviewed baseline to %q", got)
+	}
+	checks := e.gh.snapshot().checkUpdates
+	if len(checks) != 1 || checks[0].Conclusion != "failure" || checks[0].Output.Title != "Partial review" {
+		t.Errorf("partial review did not publish a failure check: %+v", checks)
+	}
+}
+
 func TestCleanIncrementalReviewPostsNothing(t *testing.T) {
 	e := newRunEnv(t)
 	e.llm.review = func(string) (string, error) { return `{"summary":"Looks fine.","findings":[]}`, nil }

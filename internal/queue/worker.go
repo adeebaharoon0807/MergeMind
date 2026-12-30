@@ -14,14 +14,20 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 )
 
+// cleanupTimeout is how long cancelled handlers may take to return.
+const cleanupTimeout = 5 * time.Second
+
 // Handler runs one task. It must be idempotent.
 type Handler func(ctx context.Context, payload []byte) error
+type TerminalFailureHandler func(ctx context.Context, payload []byte, reason string) error
 
 type WorkerConfig struct {
 	Concurrency       int
 	ReviewConcurrency int
 	ShutdownTimeout   time.Duration
 	Handlers          map[TaskType]Handler
+	TerminalFailures  map[TaskType]TerminalFailureHandler
+	RetryDelayFunc    asynq.RetryDelayFunc
 }
 
 // Worker relays, sweeps and runs tasks. Reviews get their own pool, because
@@ -33,6 +39,7 @@ type Worker struct {
 	relay   *Relay
 	sweeper *Sweeper
 	servers []*asynq.Server
+	active  sync.WaitGroup
 }
 
 func NewWorker(store *repository.Store, redis goredis.UniversalClient, log *slog.Logger, cfg WorkerConfig) (*Worker, error) {
@@ -51,11 +58,19 @@ func NewWorker(store *repository.Store, redis goredis.UniversalClient, log *slog
 	}
 
 	newServer := func(concurrency int, queues map[string]int) *asynq.Server {
+		retryDelayFunc := cfg.RetryDelayFunc
+		if retryDelayFunc == nil {
+			retryDelayFunc = func(retried int, err error, task *asynq.Task) time.Duration {
+				delay := retryDelay(retried, err, task)
+				log.Info("task retry scheduled", "type", task.Type(), "retried", retried, "retry_after", delay)
+				return delay
+			}
+		}
 		return asynq.NewServerFromRedisClient(redis, asynq.Config{
 			Concurrency:     concurrency,
 			Queues:          queues,
 			IsFailure:       isFailure,
-			RetryDelayFunc:  retryDelay,
+			RetryDelayFunc:  retryDelayFunc,
 			ErrorHandler:    asynq.ErrorHandlerFunc(w.handleError),
 			ShutdownTimeout: cfg.ShutdownTimeout,
 			Logger:          asynqLogger{log},
@@ -100,8 +115,24 @@ func (w *Worker) Run(ctx context.Context) error {
 	<-ctx.Done()
 	loops.Wait()
 	w.shutdown(w.servers)
+	w.waitForHandlers()
 
 	return nil
+}
+
+// waitForHandlers gives handlers that outlasted the shutdown timeout, and were
+// just cancelled, a moment to clean up, such as releasing a review's lease.
+func (w *Worker) waitForHandlers() {
+	done := make(chan struct{})
+	go func() {
+		w.active.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(cleanupTimeout):
+		w.log.Warn("some tasks did not stop in time")
+	}
 }
 
 func (w *Worker) shutdown(servers []*asynq.Server) {
@@ -120,6 +151,9 @@ func (w *Worker) shutdown(servers []*asynq.Server) {
 // before Asynq forgets the task.
 func (w *Worker) track(handler Handler) asynq.HandlerFunc {
 	return func(ctx context.Context, task *asynq.Task) error {
+		w.active.Add(1)
+		defer w.active.Done()
+
 		id, ok := asynq.GetTaskID(ctx)
 		if !ok {
 			return Permanent(errors.New("task has no ID"))
@@ -136,10 +170,20 @@ func (w *Worker) track(handler Handler) asynq.HandlerFunc {
 			return nil
 		}
 		if time.Since(msg.AvailableAt) > maxTaskAge {
-			return Permanent(fmt.Errorf("task is older than %s", maxTaskAge))
+			err := fmt.Errorf("task is older than %s", maxTaskAge)
+			w.log.Error("task expired", "task_id", id, "type", task.Type(), "error", err)
+			return Permanent(err)
 		}
 
 		if err := handler(ctx, task.Payload()); err != nil {
+			var retryAfter *RetryAfterError
+			if errors.As(err, &retryAfter) && retryAfter.PreserveOutboxAge {
+				saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				if deferErr := w.store.DeferOutbox(saveCtx, id, retryAfter.After); deferErr != nil {
+					return errors.Join(err, fmt.Errorf("defer outbox task age: %w", deferErr))
+				}
+			}
 			return err
 		}
 
@@ -160,7 +204,8 @@ func (w *Worker) handleError(ctx context.Context, task *asynq.Task, err error) {
 	log := w.log.With("task_id", id, "type", task.Type(), "retried", retried, "max_retry", maxRetry, "error", err)
 
 	// Must match how Asynq decides to archive a task.
-	if retried < maxRetry && !errors.Is(err, asynq.SkipRetry) {
+	exhausted := retried >= maxRetry || errors.Is(err, asynq.SkipRetry)
+	if !exhausted {
 		if isFailure(err) {
 			log.Warn("task failed and will be retried")
 		} else {
@@ -170,6 +215,13 @@ func (w *Worker) handleError(ctx context.Context, task *asynq.Task, err error) {
 	}
 
 	log.Error("task failed permanently")
+	if finalize := w.cfg.TerminalFailures[TaskType(task.Type())]; finalize != nil {
+		finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if err := finalize(finalizeCtx, task.Payload(), err.Error()); err != nil {
+			log.Error("could not finalize task's associated run", "error", err)
+		}
+	}
 
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()

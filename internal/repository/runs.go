@@ -228,6 +228,11 @@ func (s *Store) SettleRun(ctx context.Context, runID int64) error {
 		return err
 	}
 
+	// Saved responses only serve further attempts, and there will be none.
+	if err := db.Exec("DELETE FROM run_responses WHERE run_id = ?", runID).Error; err != nil {
+		return err
+	}
+
 	var totals struct {
 		Input, Output, Cost int64
 	}

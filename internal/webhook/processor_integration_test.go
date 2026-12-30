@@ -433,6 +433,14 @@ func TestUnhandledEventIsIgnored(t *testing.T) {
 	}
 }
 
+func TestCheckSuiteRequestedIsIgnored(t *testing.T) {
+	e := newEnv(t)
+	d := e.deliver(t, "check_suite", []byte(`{"action":"requested"}`))
+	if d.Status != models.DeliveryIgnored || d.Error != "event not handled" {
+		t.Errorf("got %s %q, want an intentionally ignored event", d.Status, d.Error)
+	}
+}
+
 func TestSyncInstallationReconcilesRepositories(t *testing.T) {
 	e := newEnv(t)
 	e.install(t)

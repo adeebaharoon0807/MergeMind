@@ -80,12 +80,19 @@ func (d DashboardConfig) Enabled() bool {
 // LLMConfig configures the review engine.
 type LLMConfig struct {
 	// APIKey is optional here; the worker calls RequireLLM.
-	APIKey string
-	// BaseURL overrides the Anthropic API URL, for tests and proxies.
+	Provider string
+	APIKey   string
+	// BaseURL overrides the selected provider's API URL, for tests and proxies.
 	BaseURL     string
 	Model       string
 	VerifyModel string
 	Effort      string
+	// Gemini limits are per worker process; concurrency is fixed at one.
+	GeminiRequestsPerMinute int
+	GeminiRequestsPerDay    int
+	GeminiMaxRetries        int
+	GroqRequestTokenBudget  int
+	GroqTPMBudget           int
 	// MonthlyBudgetMicroUSD is the default spending limit for each tenant.
 	MonthlyBudgetMicroUSD int64
 	// MaxDiffTokens caps how much of a pull request one run reviews.
@@ -218,25 +225,80 @@ func (c *Config) loadGitHub() []error {
 	return errs
 }
 
-const defaultModel = "claude-opus-5-5"
+const (
+	defaultAnthropicModel         = "claude-opus-5-5"
+	defaultGeminiModel            = "gemini-3.8-flash"
+	defaultGroqModel              = "openai/gpt-oss-120b"
+	defaultGroqRequestTokenBudget = 7000
+	defaultGroqTPMBudget          = 7000
+)
 
 var appSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}$`)
 
 func (c *Config) loadLLM() []error {
 	var errs []error
 
-	c.LLM = LLMConfig{
-		APIKey:      os.Getenv("LLM_API_KEY"),
-		BaseURL:     os.Getenv("LLM_BASE_URL"),
-		Model:       getEnv("LLM_MODEL", defaultModel),
-		VerifyModel: getEnv("LLM_VERIFY_MODEL", getEnv("LLM_MODEL", defaultModel)),
-		Effort:      getEnv("LLM_EFFORT", "high"),
+	provider := getEnv("LLM_PROVIDER", "gemini")
+	c.LLM = LLMConfig{Provider: provider, Effort: getEnv("LLM_EFFORT", "high")}
+
+	switch provider {
+	case "anthropic":
+		c.LLM.APIKey = os.Getenv("LLM_API_KEY")
+		c.LLM.BaseURL = os.Getenv("LLM_BASE_URL")
+		c.LLM.Model = getEnv("LLM_MODEL", defaultAnthropicModel)
+		c.LLM.VerifyModel = getEnv("LLM_VERIFY_MODEL", c.LLM.Model)
+	case "gemini":
+		c.LLM.APIKey = os.Getenv("GEMINI_API_KEY")
+		c.LLM.BaseURL = os.Getenv("GEMINI_BASE_URL")
+		c.LLM.Model = getEnv("GEMINI_MODEL", defaultGeminiModel)
+		c.LLM.VerifyModel = getEnv("GEMINI_VERIFY_MODEL", c.LLM.Model)
+		for _, setting := range []struct {
+			key, fallback string
+			min, max      int
+			target        *int
+		}{
+			{"GEMINI_REQUESTS_PER_MINUTE", "3", 1, 3, &c.LLM.GeminiRequestsPerMinute},
+			{"GEMINI_REQUESTS_PER_DAY", "20", 1, 20, &c.LLM.GeminiRequestsPerDay},
+			{"GEMINI_MAX_RETRIES", "2", 0, 2, &c.LLM.GeminiMaxRetries},
+		} {
+			n, err := strconv.Atoi(getEnv(setting.key, setting.fallback))
+			if err != nil || n < setting.min || n > setting.max {
+				errs = append(errs, fmt.Errorf("%s must be between %d and %d", setting.key, setting.min, setting.max))
+			}
+			*setting.target = n
+		}
+	case "groq":
+		c.LLM.APIKey = os.Getenv("GROQ_API_KEY")
+		c.LLM.BaseURL = os.Getenv("GROQ_BASE_URL")
+		c.LLM.Model = getEnv("GROQ_MODEL", defaultGroqModel)
+		c.LLM.VerifyModel = getEnv("GROQ_VERIFY_MODEL", c.LLM.Model)
+		n, err := strconv.Atoi(getEnv("GROQ_REQUEST_TOKEN_BUDGET", strconv.Itoa(defaultGroqRequestTokenBudget)))
+		if err != nil || n < 3000 || n >= 8000 {
+			errs = append(errs, errors.New("GROQ_REQUEST_TOKEN_BUDGET must be between 3000 and 7999"))
+		}
+		c.LLM.GroqRequestTokenBudget = n
+		tpm, err := strconv.Atoi(getEnv("GROQ_TPM_BUDGET", strconv.Itoa(defaultGroqTPMBudget)))
+		if err != nil || tpm < 1000 || tpm >= 8000 {
+			errs = append(errs, errors.New("GROQ_TPM_BUDGET must be between 1000 and 7999"))
+		}
+		if n > tpm {
+			errs = append(errs, errors.New("GROQ_REQUEST_TOKEN_BUDGET must not exceed GROQ_TPM_BUDGET"))
+		}
+		c.LLM.GroqTPMBudget = tpm
+	default:
+		errs = append(errs, errors.New("LLM_PROVIDER must be gemini, anthropic or groq"))
 	}
 
 	switch c.LLM.Effort {
 	case "low", "medium", "high", "xhigh", "max":
 	default:
 		errs = append(errs, errors.New("LLM_EFFORT must be low, medium, high, xhigh or max"))
+	}
+	if provider == "gemini" && (c.LLM.Effort == "xhigh" || c.LLM.Effort == "max") {
+		errs = append(errs, errors.New("LLM_EFFORT must be low, medium or high when LLM_PROVIDER is gemini"))
+	}
+	if provider == "groq" && (c.LLM.Effort == "xhigh" || c.LLM.Effort == "max") {
+		errs = append(errs, errors.New("LLM_EFFORT must be low, medium or high when LLM_PROVIDER is groq"))
 	}
 
 	budget, err := strconv.ParseFloat(getEnv("LLM_MONTHLY_BUDGET_USD", "100"), 64)
@@ -251,9 +313,15 @@ func (c *Config) loadLLM() []error {
 	}
 	c.LLM.MaxDiffTokens = tokens
 
+	baseURLKey := "LLM_BASE_URL"
+	if provider == "gemini" {
+		baseURLKey = "GEMINI_BASE_URL"
+	} else if provider == "groq" {
+		baseURLKey = "GROQ_BASE_URL"
+	}
 	if c.LLM.BaseURL != "" {
 		if u, err := url.Parse(c.LLM.BaseURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			errs = append(errs, errors.New("LLM_BASE_URL must be an http or https URL"))
+			errs = append(errs, fmt.Errorf("%s must be an http or https URL", baseURLKey))
 		}
 	}
 
@@ -332,7 +400,13 @@ func (c *Config) RequireDashboard() error {
 // RequireLLM reports a missing API key outside development.
 func (c *Config) RequireLLM() error {
 	if c.LLM.APIKey == "" && !c.IsDevelopment() {
-		return errors.New("invalid configuration: LLM_API_KEY is required")
+		key := "GEMINI_API_KEY"
+		if c.LLM.Provider == "anthropic" {
+			key = "LLM_API_KEY"
+		} else if c.LLM.Provider == "groq" {
+			key = "GROQ_API_KEY"
+		}
+		return fmt.Errorf("invalid configuration: %s is required", key)
 	}
 
 	return nil

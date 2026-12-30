@@ -56,8 +56,26 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	}
 
 	router.NoRoute(func(c *gin.Context) {
+		event := diagnosticHeader(c.GetHeader("X-GitHub-Event"))
+		deliveryID := diagnosticHeader(c.GetHeader("X-GitHub-Delivery"))
+		if c.Request.URL.Path == "/webhooks/github" || event != "" || deliveryID != "" {
+			cfg.Log.Warn("GitHub webhook request did not match a route",
+				"request_id", c.GetString(middleware.RequestIDKey),
+				"method", c.Request.Method,
+				"path", c.Request.URL.Path,
+				"event", event,
+				"delivery_id", deliveryID,
+			)
+		}
 		respondError(c, http.StatusNotFound, "Not found")
 	})
 
 	return router, nil
+}
+
+func diagnosticHeader(value string) string {
+	if len(value) > maxHeaderValue {
+		return value[:maxHeaderValue]
+	}
+	return value
 }

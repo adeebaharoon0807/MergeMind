@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/adeebaharoon0807/MergeMind/internal/github"
@@ -20,6 +21,9 @@ const (
 	// Longer than the review:run task timeout, so a live attempt never loses
 	// its lease. A crashed attempt's run can be claimed after this.
 	runLease = 35 * time.Minute
+	// An attempt stops this long before its task times out, so that it can
+	// still hand the rest of the review to another attempt.
+	attemptMargin = time.Minute
 	// File contents fetched at once.
 	contentParallelism = 5
 	// GitHub's compare API lists at most 300 files.
@@ -82,7 +86,13 @@ func (r *Runner) Handle(ctx context.Context, payload []byte) error {
 	}
 
 	log := r.log.With("run_id", rc.Run.ID, "repository", rc.Repository.FullName, "pull_request", rc.PullRequest.Number)
-	err = r.review(ctx, rc, log)
+	workCtx, cancel := ctx, context.CancelFunc(func() {})
+	if deadline, ok := ctx.Deadline(); ok {
+		workCtx, cancel = context.WithDeadline(ctx, deadline.Add(-attemptMargin))
+	}
+	defer cancel()
+	var answered atomic.Int64
+	err = r.review(workCtx, rc, log, &answered)
 	if err == nil {
 		return nil
 	}
@@ -100,10 +110,15 @@ func (r *Runner) Handle(ctx context.Context, payload []byte) error {
 	if retry := asRetryAfter(err); retry != nil {
 		return retry
 	}
+	// Each such attempt finishes some of a limited number of requests, so this
+	// cannot go on forever.
+	if ctx.Err() == nil && errors.Is(workCtx.Err(), context.DeadlineExceeded) && answered.Load() > 0 {
+		log.Info("review needs more time and will continue", "requests_finished", answered.Load())
+		return &queue.RetryAfterError{After: time.Second, PreserveOutboxAge: true, Err: errors.New("review continues in another attempt")}
+	}
 
 	if permanent(err) || queue.IsLastAttempt(ctx) {
-		log.Error("review failed", "error", err)
-		return r.finish(context.WithoutCancel(ctx), rc.Run.ID, models.RunFailed, failureReason(err))
+		return r.failRun(context.WithoutCancel(ctx), rc.Run.ID, failureReason(err))
 	}
 
 	log.Warn("review attempt failed and will be retried", "error", err)
@@ -126,7 +141,7 @@ func (r *Runner) claimConflict(ctx context.Context, runID int64) error {
 	return nil
 }
 
-func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *slog.Logger) error {
+func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *slog.Logger, answered *atomic.Int64) error {
 	if reason := notReviewable(rc); reason != "" {
 		return r.finish(ctx, rc.Run.ID, models.RunSkipped, reason)
 	}
@@ -167,10 +182,21 @@ func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *
 	if err := r.loadContent(ctx, gh, repo, rc.Run.HeadSHA, selected, log); err != nil {
 		return err
 	}
-	batches, over := BuildBatches(selected, r.cfg.MaxDiffTokens)
+	info := PRInfo{
+		RunID: rc.Run.ID, Repo: repo, Number: rc.PullRequest.Number, Title: detail.Title, Body: detail.Body,
+		Author: detail.User.Login, BaseRef: detail.Base.Ref,
+	}
+	batches, over, err := r.engine.BuildBatches(selected, r.cfg.MaxDiffTokens, info, settings)
+	if err != nil {
+		return queue.Permanent(err)
+	}
 	skipped = append(skipped, over...)
+	if len(batches) == 0 {
+		log.Warn("no review files fit the request budget", "run_id", rc.Run.ID, "skipped_files", skipped)
+		return r.finish(ctx, rc.Run.ID, models.RunSkipped, "no changes fit within the configured review request-token budget")
+	}
 
-	estimate, err := r.engine.EstimateMicro(batches)
+	estimate, err := r.engine.EstimateMicroForReview(batches, info, settings)
 	if err != nil {
 		return queue.Permanent(err)
 	}
@@ -187,23 +213,24 @@ func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *
 		return err
 	}
 
-	info := PRInfo{
-		Repo: repo, Number: rc.PullRequest.Number, Title: detail.Title, Body: detail.Body,
-		Author: detail.User.Login, BaseRef: detail.Base.Ref,
-	}
 	log.Info("review started", "mode", mode, "files", len(selected), "batches", len(batches),
 		"skipped_files", len(skipped), "reserved_micro_usd", estimate)
 
-	result, err := r.engine.Run(ctx, info, settings, batches, prior, r.recorder(rc.Run.ID))
+	result, err := r.engine.Run(ctx, info, settings, batches, prior, r.recorder(rc.Run.ID, answered))
 	if err != nil {
 		return err
 	}
 	if configNote != "" {
 		result.Notes = append(result.Notes, configNote)
 	}
+	result.Partial = result.Partial || requiresPartialStatus(skipped)
 
 	err = r.store.Transaction(ctx, func(tx *repository.Store) error {
-		err := tx.TransitionRun(ctx, rc.Run.ID, models.RunRunning, models.RunPublishing, "")
+		reason := ""
+		if result.Partial {
+			reason = partialReviewStatusReason
+		}
+		err := tx.TransitionRun(ctx, rc.Run.ID, models.RunRunning, models.RunPublishing, reason)
 		if errors.Is(err, repository.ErrConflict) {
 			return errSuperseded
 		}
@@ -238,6 +265,18 @@ func (r *Runner) review(ctx context.Context, rc *repository.ReviewContext, log *
 		"rejected", counts[models.FindingRejected], "suppressed", counts[models.FindingSuppressed])
 
 	return nil
+}
+
+func requiresPartialStatus(skipped []Skipped) bool {
+	for _, file := range skipped {
+		switch file.Reason {
+		case "ignored by path rules", "no text diff":
+			continue
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // changedFiles returns only the commits since the last review when that is
@@ -319,12 +358,16 @@ func loadRepoConfig(ctx context.Context, gh *github.Client, repo, baseSHA string
 }
 
 // recorder saves each model call and renews the lease. Saving fails once the
-// run is superseded, which stops the remaining requests.
-func (r *Runner) recorder(runID int64) Recorder {
+// run is superseded, which stops the remaining requests. answered counts the
+// responses that are new in this attempt.
+func (r *Runner) recorder(runID int64, answered *atomic.Int64) Recorder {
 	return func(stage string, resp *llm.Response) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
+		if resp.Cached {
+			return r.extendLease(ctx, runID)
+		}
 		err := r.store.InsertLLMCall(ctx, &models.LLMCall{
 			RunID:            runID,
 			Stage:            stage,
@@ -341,14 +384,18 @@ func (r *Runner) recorder(runID int64) Recorder {
 		if err != nil {
 			return err
 		}
-		if err := r.store.ExtendLease(ctx, runID, runLease); errors.Is(err, repository.ErrConflict) {
-			return errSuperseded
-		} else if err != nil {
-			return err
-		}
+		answered.Add(1)
 
-		return nil
+		return r.extendLease(ctx, runID)
 	}
+}
+
+func (r *Runner) extendLease(ctx context.Context, runID int64) error {
+	err := r.store.ExtendLease(ctx, runID, runLease)
+	if errors.Is(err, repository.ErrConflict) {
+		return errSuperseded
+	}
+	return err
 }
 
 // finish ends a running run and settles its budget. A run that was
@@ -373,6 +420,58 @@ func (r *Runner) settle(ctx context.Context, runID int64) error {
 	return r.store.Transaction(ctx, func(tx *repository.Store) error {
 		return settleAndClose(ctx, tx, runID)
 	})
+}
+
+// FinalizeTaskFailure fails a review when its queue task cannot be retried or
+// has expired before the runner could handle it.
+func (r *Runner) FinalizeTaskFailure(ctx context.Context, payload []byte, reason string) error {
+	var task queue.RunReviewPayload
+	if err := queue.DecodePayload(payload, &task); err != nil {
+		return err
+	}
+	return r.failRun(ctx, task.RunID, reason)
+}
+
+func (r *Runner) failRun(ctx context.Context, runID int64, reason string) error {
+	finalized := false
+	err := r.store.Transaction(ctx, func(tx *repository.Store) error {
+		rc, err := tx.ReviewContext(ctx, runID)
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch rc.Run.Status {
+		case models.RunQueued, models.RunRunning:
+			if err := tx.TransitionRun(ctx, runID, rc.Run.Status, models.RunFailed, reason); errors.Is(err, repository.ErrConflict) {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			finalized = true
+		case models.RunFailed, models.RunSkipped, models.RunSuperseded:
+			// A prior terminal transition may have raced task failure before
+			// its reservation was settled.
+			return tx.SettleRun(ctx, runID)
+		default:
+			return nil
+		}
+		if err := tx.SettleRun(ctx, runID); err != nil {
+			return err
+		}
+		if _, err := queue.Enqueue(ctx, tx, queue.TaskPublishReview, queue.RunReviewPayload{RunID: runID}, 0); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if finalized {
+		r.log.Error("review run failed permanently", "run_id", runID, "reason", reason)
+	}
+	return nil
 }
 
 // settleAndClose settles a finished run's budget and queues the task that
@@ -429,6 +528,15 @@ func notReviewable(rc *repository.ReviewContext) string {
 // asRetryAfter turns a rate limit into a delayed retry that does not use up
 // the task's retries. It returns nil for any other error.
 func asRetryAfter(err error) error {
+	var dailyQuota *llm.DailyQuotaError
+	if errors.As(err, &dailyQuota) {
+		wait := time.Until(dailyQuota.ResetAt)
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return &queue.RetryAfterError{After: wait, PreserveOutboxAge: true, Err: err}
+	}
+
 	var llmLimit *llm.RateLimitError
 	if errors.As(err, &llmLimit) {
 		return &queue.RetryAfterError{After: llmLimit.RetryAfter, Err: err}
@@ -445,6 +553,7 @@ func asRetryAfter(err error) error {
 func permanent(err error) bool {
 	var apiErr *github.APIError
 	return errors.Is(err, llm.ErrInvalidRequest) ||
+		errors.Is(err, llm.ErrInvalidResponse) ||
 		errors.Is(err, errNoApp) ||
 		errors.Is(err, github.ErrNotFound) ||
 		errors.Is(err, github.ErrUnprocessable) ||
@@ -456,6 +565,8 @@ func failureReason(err error) string {
 	switch {
 	case errors.Is(err, llm.ErrInvalidRequest):
 		return "the AI model rejected the review request"
+	case errors.Is(err, llm.ErrInvalidResponse):
+		return "the AI model returned a response that did not match the required review format"
 	case errors.Is(err, errNoApp):
 		return errNoApp.Error()
 	case errors.Is(err, github.ErrNotFound):
